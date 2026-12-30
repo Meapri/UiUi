@@ -49,6 +49,12 @@ void ContentView::ensureRow() {
     s.row_ = std::make_shared<View>();
     s.row_->setUserInteractionEnabled(false);
     s.row_->layer()->setName("SegmentContentRow");
+    // The row is captured within an isolated composition, where vibrant content would have no backdrop
+    // to map but that capture of itself. On a material its labels keep their plain colors.
+    auto overrides = s.row_->traitOverrides();
+    overrides.vibrancy = UserInterfaceVibrancy::None;
+    overrides.userInterfaceRenderingMode = UserInterfaceRenderingMode::Standard;
+    s.row_->setTraitOverrides(overrides);
     // The row draws through its capture and the lens's content portal, which hides it in place; it
     // is not hidden itself, since a replay keeps its source's hidden state.
     addSubview(s.row_);

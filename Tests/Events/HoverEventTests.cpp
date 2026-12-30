@@ -3,6 +3,7 @@
 //  Copyright (c) 2026 ktiays. All rights reserved.
 //
 
+#include "UiUi/Application/WindowScene.h"
 #include "UiUi/Events/EventDispatcher.h"
 #include "UiUi/Events/Internal/HoverEvent/HoverEvent.h"
 #include "UiUi/Gestures/HoverGestureRecognizer/HoverGestureRecognizer.h"
@@ -286,6 +287,69 @@ void cachedPropertiesAndExitLocation() {
     f.exit({10, 10});
     require(endLocation && endLocation->x == 0 && endLocation->y == 0, "The exited hover kept its location");
 }
+
+size_t drawnPointers(const Window &window) {
+    size_t count = 0;
+    for (const auto &view : window.subviews()) {
+        count += view->layer()->name() == "DrawnPointerView";
+    }
+    return count;
+}
+
+// A scene drops hovering unless UiUi draws the pointer or the platform's cursor hovers, and only the former
+// adds a drawn pointer.
+void platformPointerHoversWithoutADrawnPointer() {
+    auto scene = std::make_shared<WindowScene>();
+    auto window = std::make_shared<Window>();
+    auto view = std::make_shared<View>();
+    scene->setBounds({0, 0, 400, 400});
+    scene->addWindow(window);
+    window->setFrame({0, 0, 400, 400});
+    view->setFrame({100, 100, 100, 100});
+    window->addSubview(view);
+    window->makeKeyAndVisible();
+    auto hover = std::make_shared<HoverGestureRecognizer>();
+    view->addGestureRecognizer(hover);
+    Recorder log(hover);
+    double time = 1;
+    const auto move = [&](double x, bool exited = false) {
+        HoverFrame frame;
+        frame.location = {x, 150};
+        frame.exited = exited;
+        frame.timestamp = time += 0.01;
+        scene->dispatchHover(frame);
+    };
+
+    move(150);
+    require(log.states.empty(), "A scene without a hovering pointer delivered hover");
+
+    scene->setPlatformPointerHovers(true);
+    move(150);
+    move(160);
+    move(250);
+    require(
+        log.states == std::vector{GestureState::Began, GestureState::Changed, GestureState::Ended},
+        "The platform's cursor did not enter, move over and leave the view"
+    );
+    move(150);
+    move(150, true);
+    require(log.states.back() == GestureState::Ended, "Leaving the scene did not end the hover");
+    require(!scene->drawsPointer() && drawnPointers(*window) == 0, "UiUi drew a second pointer");
+
+    // Drawing the pointer for a while leaves the platform's hovering alone.
+    scene->setDrawsPointer(true);
+    move(150);
+    require(drawnPointers(*window) == 1, "UiUi did not draw the pointer it was asked for");
+    scene->setDrawsPointer(false);
+    require(recognizingState(hover->state()), "The platform's hover ended with the drawn pointer");
+    require(drawnPointers(*window) == 0, "The drawn pointer stayed");
+
+    scene->setPlatformPointerHovers(false);
+    require(log.states.back() == GestureState::Ended, "Turning hovering off did not end the hover");
+    const auto count = log.states.size();
+    move(150);
+    require(log.states.size() == count, "Hover arrived after it was turned off");
+}
 } // namespace
 
 int main() {
@@ -296,6 +360,7 @@ int main() {
         {"eventTypesStaySeparate", eventTypesStaySeparate},
         {"pressPausesHover", pressPausesHover},
         {"cachedPropertiesAndExitLocation", cachedPropertiesAndExitLocation},
+        {"platformPointerHoversWithoutADrawnPointer", platformPointerHoversWithoutADrawnPointer},
     };
     int failures = 0;
     for (const auto &[name, test] : tests) {

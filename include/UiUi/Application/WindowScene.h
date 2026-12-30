@@ -139,9 +139,18 @@ class WindowScene : public Responder {
     // the sequence's frames.
     void dispatchScroll(ScrollFrame frame);
 
-    // While the host draws the pointer, route hover in scene coordinates to the window under it.
-    // Leaving a window or switching back to touch input ends the current hover.
+    // While UiUi draws the pointer or the platform's cursor hovers, route hover in scene coordinates to the
+    // window under it. Leaving a window or switching back to touch input ends the current hover.
     void dispatchHover(HoverFrame frame);
+
+    // UiUi design: whether the platform's own cursor hovers over the scene's content. A desktop host turns it
+    // on: hover recognizers then follow the cursor the platform draws, and UiUi draws none
+    // (setDrawsPointer). Off by default, so a mouse without a drawn pointer is touch input only.
+    void setPlatformPointerHovers(bool hovers);
+
+    bool platformPointerHovers() const {
+        return platformPointerHovers_;
+    }
 
     // The scene's pointer lock state: each window's hover event learns of the change and cancels
     // its hover recognizers.
@@ -209,6 +218,8 @@ class WindowScene : public Responder {
     bool hasPendingUpdates() const;
 
     private:
+    void endHover();
+
     std::vector<std::weak_ptr<UpdateLink>> updateLinks_;
     bool updating_ = false;
 
@@ -230,6 +241,7 @@ class WindowScene : public Responder {
     bool pointerLocked_ = false;
     bool prefersPointerLocked_ = false;
     bool drawsPointer_ = false;
+    bool platformPointerHovers_ = false;
     std::function<void(bool)> drawnPointerRequestHandler_;
     bool prefersDrawnPointer_ = false;
     FeedbackPerformerProvider feedbackPerformerProvider_;

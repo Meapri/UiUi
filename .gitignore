@@ -4,6 +4,8 @@ build/
 .gradle/
 .cxx/
 local.properties
+.build-linux*/
+/build*/
 cmake-build-*/
 .cache/
 compile_commands.json

@@ -497,7 +497,7 @@ bool SwitchModernVisualElement::advanceAnimations(double timestamp) {
     if (auto &animation = wellPositionAnimation_) {
         const double step = std::min(dt, animation->duration - animation->elapsed);
         if (step > 0) {
-            animation->position.advance(step, {0.0, 0.0});
+            animation->position.advance(step, SpringTolerance{0.0, 0.0});
         }
         animation->elapsed += dt;
         if (animation->elapsed >= animation->duration) {

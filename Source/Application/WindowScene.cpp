@@ -349,7 +349,7 @@ void WindowScene::dispatchHover(HoverFrame event) {
         throw std::invalid_argument("Hover input must be finite");
     }
     const auto lifetime = shared_from_this();
-    if (!drawsPointer_ && !event.exited) {
+    if (!drawsPointer_ && !platformPointerHovers_ && !event.exited) {
         return;
     }
     lastHoverFrame_ = event;
@@ -407,15 +407,33 @@ void WindowScene::setDrawsPointer(bool draws) {
     }
     const auto lifetime = shared_from_this();
     drawsPointer_ = draws;
-    if (!draws && !hoveredWindow_.expired()) {
-        auto exit = lastHoverFrame_;
-        exit.exited = true;
-        exit.timestamp = currentMediaTime().value_or(exit.timestamp);
-        dispatchHover(exit);
+    if (!draws && !platformPointerHovers_) {
+        endHover();
     }
     for (const auto &window : windows()) {
         window->eventDispatcher()->updateDrawnPointer();
     }
+}
+
+void WindowScene::setPlatformPointerHovers(bool hovers) {
+    if (platformPointerHovers_ == hovers) {
+        return;
+    }
+    const auto lifetime = shared_from_this();
+    platformPointerHovers_ = hovers;
+    if (!hovers && !drawsPointer_) {
+        endHover();
+    }
+}
+
+void WindowScene::endHover() {
+    if (hoveredWindow_.expired()) {
+        return;
+    }
+    auto exit = lastHoverFrame_;
+    exit.exited = true;
+    exit.timestamp = currentMediaTime().value_or(exit.timestamp);
+    dispatchHover(exit);
 }
 
 void WindowScene::cancelAllPointers() {

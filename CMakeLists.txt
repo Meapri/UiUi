@@ -53,9 +53,16 @@ elseif(NOT EXISTS "${UIUI_IPR_SOURCE_DIR}/CMakeLists.txt")
     endif()
 endif()
 
-# The tests are native executables; the browser build has none.
+set(UIUI_IS_LINUX OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT EMSCRIPTEN)
+    set(UIUI_IS_LINUX ON)
+endif()
+# Whether this is the project being built, and not a part of an application (add_subdirectory).
+string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" UIUI_IS_TOP_LEVEL)
+
+# The tests are native executables; the browser build has none, and neither has a Linux application's build.
 set(UIUI_TESTS_DEFAULT ON)
-if(EMSCRIPTEN)
+if(EMSCRIPTEN OR (UIUI_IS_LINUX AND NOT UIUI_IS_TOP_LEVEL))
     set(UIUI_TESTS_DEFAULT OFF)
 endif()
 
@@ -331,6 +338,15 @@ elseif(EMSCRIPTEN)
     set_source_files_properties(Platform/Web/Images/ImageDecoder.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${EMSCRIPTEN_ROOT_PATH}/third_party"
         COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O2>")
+elseif(UIUI_IS_LINUX)
+    include(Platform/Linux/cmake/PlatformSources.cmake)
+    uiui_linux_platform_sources(UiUi)
+    if(NOT UIUI_BUILD_SYSTEM_RESOURCES)
+        # Image::systemNamed finds the drawings of Resources/LinuxSymbols inside the library; a separate
+        # UiUi.resources (UIUI_BUILD_SYSTEM_RESOURCES) takes their place.
+        include(Resources/LinuxSymbols/LinuxSymbols.cmake)
+        uiui_add_linux_symbols(UiUi)
+    endif()
 else()
     target_sources(UiUi PRIVATE
         Source/Application/Internal/UnsupportedDefaultWritingDirection.cpp
@@ -359,6 +375,13 @@ set_target_properties(UiUi PROPERTIES
     POSITION_INDEPENDENT_CODE ${UIUI_POSITION_INDEPENDENT_CODE}
 )
 
+# Whether Image::systemNamed has symbols, for the tests.
+if(UIUI_BUILD_SYSTEM_RESOURCES OR UIUI_IS_LINUX)
+    set(UIUI_HAS_SYSTEM_RESOURCES ON)
+else()
+    set(UIUI_HAS_SYSTEM_RESOURCES OFF)
+endif()
+
 option(UIUI_BUILD_TESTS "Build UiUi tests" ${UIUI_TESTS_DEFAULT})
 if(UIUI_BUILD_TESTS)
     enable_testing()
@@ -366,25 +389,28 @@ if(UIUI_BUILD_TESTS)
     target_link_libraries(UiUiViewAnimationTests PRIVATE UiUi::UiUi)
     target_include_directories(UiUiViewAnimationTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME UiUiViewAnimationTests COMMAND UiUiViewAnimationTests)
-    if(APPLE)
+    if(APPLE OR UIUI_IS_LINUX)
         add_executable(UiUiTextTests Tests/Text/TextTests.cpp)
         target_link_libraries(UiUiTextTests PRIVATE UiUi::UiUi)
         target_include_directories(UiUiTextTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME UiUiTextTests COMMAND UiUiTextTests)
+        add_executable(UiUiSymbolImageTests Tests/Images/SymbolImageTests.cpp)
+        target_link_libraries(UiUiSymbolImageTests PRIVATE UiUi::UiUi)
+        target_include_directories(UiUiSymbolImageTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_definitions(UiUiSymbolImageTests PRIVATE UIUI_TESTS_EXPECT_SYSTEM_RESOURCES=$<BOOL:${UIUI_HAS_SYSTEM_RESOURCES}>)
+        add_test(NAME UiUiSymbolImageTests COMMAND UiUiSymbolImageTests)
+    endif()
+    if(APPLE)
+        # Makes its pictures with CoreGraphics.
         add_executable(UiUiImageTests Tests/Images/ImageTests.cpp)
         target_link_libraries(UiUiImageTests PRIVATE UiUi::UiUi)
         target_include_directories(UiUiImageTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME UiUiImageTests COMMAND UiUiImageTests)
-        add_executable(UiUiSymbolImageTests Tests/Images/SymbolImageTests.cpp)
-        target_link_libraries(UiUiSymbolImageTests PRIVATE UiUi::UiUi)
-        target_include_directories(UiUiSymbolImageTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-        target_compile_definitions(UiUiSymbolImageTests PRIVATE UIUI_TESTS_EXPECT_SYSTEM_RESOURCES=$<BOOL:${UIUI_BUILD_SYSTEM_RESOURCES}>)
-        add_test(NAME UiUiSymbolImageTests COMMAND UiUiSymbolImageTests)
     endif()
     add_executable(UiUiResourceBundleTests Tests/Resources/ResourceBundleTests.cpp)
     target_link_libraries(UiUiResourceBundleTests PRIVATE UiUi::UiUi)
     target_include_directories(UiUiResourceBundleTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_definitions(UiUiResourceBundleTests PRIVATE UIUI_TESTS_EXPECT_SYSTEM_RESOURCES=$<BOOL:${UIUI_BUILD_SYSTEM_RESOURCES}>)
+    target_compile_definitions(UiUiResourceBundleTests PRIVATE UIUI_TESTS_EXPECT_SYSTEM_RESOURCES=$<BOOL:${UIUI_HAS_SYSTEM_RESOURCES}>)
     add_test(NAME UiUiResourceBundleTests COMMAND UiUiResourceBundleTests)
     add_executable(UiUiVelocityIntegratorTests Tests/Animation/VelocityIntegratorTests.cpp)
     target_link_libraries(UiUiVelocityIntegratorTests PRIVATE UiUi::UiUi)
@@ -538,6 +564,18 @@ if(UIUI_BUILD_ANDROID)
         message(FATAL_ERROR "UiUiAndroid requires Android")
     endif()
     include(cmake/Android.cmake)
+endif()
+
+# The Linux host (UiUi::LinuxHost: windows and shell panels on Wayland, text input, IPR on Vulkan) and the
+# native gallery.
+if(UIUI_IS_LINUX)
+    option(UIUI_BUILD_LINUX_GALLERY "Build uiui-kitgallery" ${UIUI_IS_TOP_LEVEL})
+    set(UIUI_LINUX_BUILD_TESTS ${UIUI_BUILD_TESTS} CACHE BOOL
+        "Build the Linux host's unit and compositor tests" FORCE)
+    add_subdirectory(Platform/Linux)
+    if(UIUI_BUILD_LINUX_GALLERY)
+        add_subdirectory(KitGallery/Linux)
+    endif()
 endif()
 
 # Tests drive contacts through the shared touch input support (Tests/Support/TouchInput.h), included

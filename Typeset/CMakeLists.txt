@@ -38,6 +38,24 @@ elseif(EMSCRIPTEN)
         $<$<NOT:$<CONFIG:Debug>>:-fvisibility=hidden>)
     target_link_options(Typeset PUBLIC -fwasm-exceptions
         $<$<NOT:$<CONFIG:Debug>>:-flto>)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Fontconfig finds the fonts, HarfBuzz shapes, FreeType draws, and ICU supplies Unicode's text
+    # boundaries and bidirectional levels.
+    find_package(PkgConfig REQUIRED)
+    # Global targets: a static library's dependencies are linked by the directories that use it.
+    pkg_check_modules(TYPESET_LINUX REQUIRED IMPORTED_TARGET GLOBAL
+        fontconfig>=2.13 freetype2 harfbuzz>=4.0 icu-uc)
+    target_sources(Typeset PRIVATE
+        Platform/Linux/Font.cpp
+        Platform/Linux/FontFace.cpp
+        Platform/Linux/TextAnalysis.cpp
+        Platform/Linux/TextLayout.cpp
+        Platform/Linux/TextShaper.cpp
+    )
+    # The C interface of ICU only.
+    set_source_files_properties(Platform/Linux/TextAnalysis.cpp PROPERTIES
+        COMPILE_DEFINITIONS U_SHOW_CPLUSPLUS_API=0)
+    target_link_libraries(Typeset PRIVATE PkgConfig::TYPESET_LINUX)
 else()
     target_sources(Typeset PRIVATE
         Platform/Unsupported/Font.cpp
@@ -63,4 +81,10 @@ if(TYPESET_BUILD_TESTS AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_executable(TypesetTests Tests/TypesetTests.cpp)
     target_link_libraries(TypesetTests PRIVATE Typeset::Typeset)
     add_test(NAME TypesetTests COMMAND TypesetTests)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(TypesetLinuxTextTests Platform/Linux/Tests/LinuxTextTests.cpp)
+        target_link_libraries(TypesetLinuxTextTests PRIVATE Typeset::Typeset)
+        target_include_directories(TypesetLinuxTextTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        add_test(NAME TypesetLinuxTextTests COMMAND TypesetLinuxTextTests)
+    endif()
 endif()
