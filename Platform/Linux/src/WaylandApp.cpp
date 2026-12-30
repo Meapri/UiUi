@@ -267,12 +267,25 @@ void WaylandApp::Impl::connectionLost() {
 }
 
 void WaylandApp::Impl::pump() {
-    // Drawing may show, hide or create other surfaces.
-    const auto current = surfaces;
+    if (surfaces.empty()) {
+        return;
+    }
+    if (surfaces.size() == 1) {
+        surfaces[0]->pump();
+        return;
+    }
+    // Drawing may show, hide or create other surfaces. Reuse scratch storage across passes.
+    std::vector<LinuxSurface::State *> current;
+    current.swap(pumpScratch);
+    current.assign(surfaces.begin(), surfaces.end());
     for (auto *surface : current) {
         if (std::ranges::find(surfaces, surface) != surfaces.end()) {
             surface->pump();
         }
+    }
+    current.clear();
+    if (pumpScratch.empty()) {
+        pumpScratch.swap(current);
     }
 }
 

@@ -85,10 +85,7 @@ std::string LumenGlassClient::key() const {
     return key;
 }
 
-void LumenGlassClient::setCards(std::vector<GlassCard> cards, std::string paletteRevision) {
-    std::erase_if(cards, [](const GlassCard &card) { return !glasswire::encode(card); });
-    cards_ = std::move(cards);
-    palette_ = std::move(paletteRevision);
+void LumenGlassClient::finishSetCards() {
     if (!glass_) {
         return;
     }
@@ -111,6 +108,24 @@ void LumenGlassClient::setCards(std::vector<GlassCard> cards, std::string palett
     }
 }
 
+void LumenGlassClient::setCards(std::vector<GlassCard> cards, std::string paletteRevision) {
+    std::erase_if(cards, [](const GlassCard &card) { return !glasswire::encode(card); });
+    cards_ = std::move(cards);
+    palette_ = std::move(paletteRevision);
+    finishSetCards();
+}
+
+void LumenGlassClient::setCards(std::span<const GlassCard> cards, std::string_view paletteRevision) {
+    cards_.clear();
+    for (const auto &card : cards) {
+        if (glasswire::encode(card)) {
+            cards_.push_back(card);
+        }
+    }
+    palette_.assign(paletteRevision);
+    finishSetCards();
+}
+
 void LumenGlassClient::expectCards(std::vector<GlassCard> cards) {
     if (!glass_ || state_ != State::Idle || accepted_) {
         return;
@@ -121,29 +136,46 @@ void LumenGlassClient::expectCards(std::vector<GlassCard> cards) {
     }
 }
 
+void LumenGlassClient::expectCards(std::span<const GlassCard> cards) {
+    if (!glass_ || state_ != State::Idle || accepted_) {
+        return;
+    }
+    size_t valid = 0;
+    for (const auto &card : cards) {
+        valid += glasswire::encode(card).has_value() ? 1u : 0u;
+    }
+    if (valid <= glasswire::maxCards) {
+        expected_.clear();
+        for (const auto &card : cards) {
+            if (glasswire::encode(card)) {
+                expected_.push_back(card);
+            }
+        }
+    }
+}
+
 bool LumenGlassClient::isCompositorGlassActive(uint32_t cardId) const {
     return glass_ && state_ == State::Active &&
            std::ranges::any_of(cards_, [&](const GlassCard &card) { return card.id == cardId; });
 }
 
-std::optional<LumenGlassClient::Batch> LumenGlassClient::due(int32_t width, int32_t height) const {
+std::optional<LumenGlassClient::DueBatch> LumenGlassClient::due(int32_t width, int32_t height) const {
     if (!glass_) {
         return std::nullopt;
     }
-    Batch next{kActivate, width, height, cards_, palette_};
     if (state_ == State::Active) {
-        return serverHolds_ && next == last_ ? std::nullopt : std::optional(std::move(next));
+        if (serverHolds_ && last_.phase == kActivate && last_.width == width && last_.height == height &&
+            last_.cards == cards_ && last_.palette == palette_) {
+            return std::nullopt;
+        }
+        return DueBatch{kActivate, width, height, &cards_, &palette_};
     }
     if (state_ == State::Preparing && !prepareSent_ && !serverHolds_) {
-        next.phase = kPrepare;
-        if (cards_.empty()) {
-            next.cards = expected_;
-        }
-        return next;
+        return DueBatch{kPrepare, width, height, cards_.empty() ? &expected_ : &cards_, &palette_};
     }
     // A list from before the handshake started over, or one the cards left behind.
     if (serverHolds_ && !(state_ == State::Preparing && prepareSent_)) {
-        return Batch{.phase = kClear, .cards = {}, .palette = {}};
+        return DueBatch{.phase = kClear};
     }
     return std::nullopt;
 }
@@ -181,7 +213,7 @@ void LumenGlassClient::commitWasLost() {
 
 void LumenGlassClient::sendClearForHide() {
     if (glass_ && serverHolds_) {
-        send(Batch{.phase = kClear, .cards = {}, .palette = {}});
+        send(DueBatch{.phase = kClear});
     }
     state_ = State::Idle;
     serverHolds_ = prepareSent_ = accepted_ = false;
@@ -189,17 +221,23 @@ void LumenGlassClient::sendClearForHide() {
     refused_.reset();
 }
 
-void LumenGlassClient::send(const Batch &batch) {
-    std::vector<uint8_t> bytes(batch.cards.size() * glasswire::cardBytes);
-    for (size_t index = 0; index < batch.cards.size(); ++index) {
-        const auto &card = batch.cards[index];
+void LumenGlassClient::send(const DueBatch &batch) {
+    const size_t count = batch.cards ? batch.cards->size() : 0;
+    const char *paletteStr = batch.palette ? batch.palette->c_str() : "";
+    wireBuffer_.resize(count * glasswire::cardBytes);
+    for (size_t index = 0; index < count; ++index) {
+        const auto &card = (*batch.cards)[index];
         // setCards dropped every card that does not encode.
-        glasswire::store(*glasswire::encode(card), bytes.data() + index * glasswire::cardBytes);
+        glasswire::store(*glasswire::encode(card), wireBuffer_.data() + index * glasswire::cardBytes);
         lumen_glass_surface_v1_set_profile(
-            glass_, card.id, static_cast<uint32_t>(card.profile), batch.palette.c_str()
+            glass_, card.id, static_cast<uint32_t>(card.profile), paletteStr
         );
     }
-    wl_array cards{.size = bytes.size(), .alloc = bytes.size(), .data = bytes.data()};
+    wl_array cards{
+        .size = wireBuffer_.size(),
+        .alloc = wireBuffer_.size(),
+        .data = wireBuffer_.empty() ? nullptr : wireBuffer_.data(),
+    };
     ++serial_;
     lumen_glass_surface_v1_replace(
         glass_,
@@ -210,7 +248,19 @@ void LumenGlassClient::send(const Batch &batch) {
         batch.height,
         &cards
     );
-    last_ = batch;
+    last_.phase = batch.phase;
+    last_.width = batch.width;
+    last_.height = batch.height;
+    if (batch.cards) {
+        last_.cards.assign(batch.cards->begin(), batch.cards->end());
+    } else {
+        last_.cards.clear();
+    }
+    if (batch.palette) {
+        last_.palette.assign(*batch.palette);
+    } else {
+        last_.palette.clear();
+    }
     serverHolds_ = batch.phase != kClear;
     if (batch.phase == kClear) {
         clearSerial_ = serial_;

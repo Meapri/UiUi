@@ -4,6 +4,8 @@
 
 #include "Typeset/Platform/Linux/FontFace.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <climits>
 #include <cmath>
@@ -166,8 +168,12 @@ struct Face::Storage {
     bool opticalSize = false;
     // The face's size and glyph slot, and the glyph cache.
     std::mutex mutex;
+    FT_F26Dot6 lastCharSize = 0;
     std::unordered_map<uint64_t, std::shared_ptr<const GlyphBitmap>> glyphs;
     size_t glyphBytes = 0;
+    // Lock-free direct-mapped nominal glyph coverage cache: (codepoint << 2) | (covered ? 2 : 1).
+    static constexpr size_t coverCacheSize = 1024;
+    std::array<std::atomic<uint32_t>, coverCacheSize> coverCache_{};
 
     Storage() = default;
     Storage(const Storage &) = delete;
@@ -361,9 +367,16 @@ void Face::Storage::setVariations(double opticalSizeValue) {
 // Loads an outline into the glyph slot. Outlines keep their designed shapes and are fitted only
 // vertically, so stems and advances stay where HarfBuzz placed them at every scale.
 bool Face::Storage::loadOutline(uint32_t index, double pixelSize) {
-    if (!FT_IS_SCALABLE(face) || pixelSize > 32000 ||
-        FT_Set_Char_Size(face, 0, fixedSize(pixelSize), 72, 72) != 0) {
+    if (!FT_IS_SCALABLE(face) || pixelSize > 32000) {
         return false;
+    }
+    const FT_F26Dot6 charSize = fixedSize(pixelSize);
+    if (charSize != lastCharSize) {
+        if (FT_Set_Char_Size(face, 0, charSize, 72, 72) != 0) {
+            lastCharSize = 0;
+            return false;
+        }
+        lastCharSize = charSize;
     }
     const bool fits = !description.synthesizesItalic && pixelSize <= 48;
     const FT_Int32 flags = FT_LOAD_NO_BITMAP | (fits ? FT_LOAD_TARGET_LIGHT : FT_LOAD_NO_HINTING);
@@ -388,6 +401,7 @@ bool Face::Storage::loadStrike(uint32_t index, double pixelSize, double &ratio) 
             best = strike;
         }
     }
+    lastCharSize = 0;
     if (best < 0 || face->available_sizes[best].y_ppem <= 0 || FT_Select_Size(face, best) != 0 ||
         FT_Load_Glyph(face, index, FT_LOAD_COLOR) != 0 || face->glyph->format != FT_GLYPH_FORMAT_BITMAP ||
         face->glyph->bitmap.pixel_mode != FT_PIXEL_MODE_BGRA) {
@@ -514,6 +528,18 @@ bool Face::hasOpticalSizeAxis() const {
 }
 
 bool Face::covers(char32_t character) const {
+    const uint32_t code = static_cast<uint32_t>(character);
+    if (code <= 0x10FFFFu) {
+        const size_t slot = (code ^ (code >> 9)) & (Storage::coverCacheSize - 1);
+        const uint32_t entry = storage_->coverCache_[slot].load(std::memory_order_relaxed);
+        if ((entry & 3u) != 0 && (entry >> 2) == code) {
+            return (entry & 2u) != 0;
+        }
+        hb_codepoint_t glyph = 0;
+        const bool covered = hb_font_get_nominal_glyph(storage_->font, character, &glyph) && glyph != 0;
+        storage_->coverCache_[slot].store((code << 2) | (covered ? 2u : 1u), std::memory_order_relaxed);
+        return covered;
+    }
     hb_codepoint_t glyph = 0;
     return hb_font_get_nominal_glyph(storage_->font, character, &glyph) && glyph != 0;
 }
@@ -542,6 +568,40 @@ std::shared_ptr<const GlyphBitmap> Face::glyph(uint32_t index, double pixelSize,
     storage_->glyphBytes += bytes;
     storage_->glyphs.emplace(key, result);
     return result;
+}
+
+void Face::drawCachedGlyphs(
+    std::span<const GlyphDrawItem> items, double pixelSize, GlyphDrawCallback callback, void *context
+) const {
+    if (items.empty() || !(pixelSize > 0) || pixelSize > maximumCachedPixelSize) {
+        return;
+    }
+    const uint64_t sizeBits = uint64_t(fixedSize(pixelSize)) << 2;
+    std::lock_guard lock(storage_->mutex);
+    for (const auto &item : items) {
+        const uint64_t key = (uint64_t(item.index) << 24) | sizeBits | uint64_t(item.phase & 3);
+        const GlyphBitmap *bitmapPtr = nullptr;
+        if (const auto found = storage_->glyphs.find(key); found != storage_->glyphs.end()) {
+            bitmapPtr = found->second.get();
+        } else {
+            auto bitmap = std::make_shared<GlyphBitmap>();
+            std::shared_ptr<const GlyphBitmap> result;
+            if (storage_->render(item.index, pixelSize, item.phase & 3, *bitmap)) {
+                result = std::move(bitmap);
+            }
+            const size_t bytes = (result ? result->pixels.size() : 0) + 128;
+            if (storage_->glyphBytes + bytes > maximumGlyphBytes) {
+                storage_->glyphs.clear();
+                storage_->glyphBytes = 0;
+            }
+            storage_->glyphBytes += bytes;
+            bitmapPtr = result.get();
+            storage_->glyphs.emplace(key, std::move(result));
+        }
+        if (bitmapPtr && !bitmapPtr->pixels.empty()) {
+            callback(*bitmapPtr, item, context);
+        }
+    }
 }
 
 std::optional<GlyphBitmap>
@@ -708,8 +768,16 @@ std::shared_ptr<FallbackList> fallbackList(bool monospaced, int weight, bool ita
 
 class ResolvedFaceSet final : public FaceSet {
     public:
-    ResolvedFaceSet(std::shared_ptr<const Face> primary, std::shared_ptr<FallbackList> fallbacks, double size)
-        : primary_(std::move(primary)), fallbacks_(std::move(fallbacks)), pointSize_(size) {}
+    ResolvedFaceSet(
+        std::shared_ptr<const Face> primary,
+        std::shared_ptr<FallbackList> fallbacks,
+        bool monospaced,
+        int weight,
+        bool italic,
+        double size
+    )
+        : primary_(std::move(primary)), fallbacks_(std::move(fallbacks)), monospaced_(monospaced),
+          weight_(weight), italic_(italic), pointSize_(size) {}
 
     const std::shared_ptr<const Face> &primary() const override {
         return primary_;
@@ -753,6 +821,9 @@ class ResolvedFaceSet final : public FaceSet {
         if (const auto found = chosen_.find(key); found != chosen_.end()) {
             return found->second;
         }
+        if (!fallbacks_) {
+            fallbacks_ = fallbackList(monospaced_, weight_, italic_);
+        }
         auto face = search(written, composed, prefersColor);
         if (!face && prefersColor && (primaryCovers(written) || primaryCovers(composed))) {
             face = primary_;
@@ -788,7 +859,10 @@ class ResolvedFaceSet final : public FaceSet {
     }
 
     std::shared_ptr<const Face> primary_;
-    std::shared_ptr<FallbackList> fallbacks_;
+    mutable std::shared_ptr<FallbackList> fallbacks_;
+    bool monospaced_ = false;
+    int weight_ = 400;
+    bool italic_ = false;
     double pointSize_;
     mutable std::mutex mutex_;
     mutable std::unordered_map<std::u32string, std::shared_ptr<const Face>> chosen_;
@@ -857,24 +931,76 @@ std::optional<FaceDescription> namedDescription(const FaceRequest &request) {
     return describe(pattern.get(), font.get());
 }
 
+std::optional<FaceDescription> systemMatchDescription(bool monospaced, int weight, bool italic) {
+    static const std::string systemFamilies[] = {
+        "Pretendard", "Pretendard Variable", "system-ui", "sans-serif"
+    };
+    static const std::string monospacedFamilies[] = {"monospace"};
+    const Pattern pattern = makePattern(
+        monospaced ? std::span<const std::string>(monospacedFamilies)
+                   : std::span<const std::string>(systemFamilies),
+        weight,
+        italic
+    );
+    FcConfigSubstitute(nullptr, pattern.get(), FcMatchPattern);
+    FcDefaultSubstitute(pattern.get());
+    FcResult result = FcResultMatch;
+    const Pattern matched(FcFontMatch(nullptr, pattern.get(), &result));
+    if (!matched) {
+        return std::nullopt;
+    }
+    const std::string format = patternString(matched.get(), FC_FONTFORMAT);
+    if ((format != "TrueType" && format != "CFF") || patternBool(matched.get(), FC_COLOR)) {
+        return std::nullopt;
+    }
+    FaceDescription description;
+    description.path = patternString(matched.get(), FC_FILE);
+    description.index = patternInteger(matched.get(), FC_INDEX, 0);
+    description.weight = patternWeight(matched.get());
+    // FcFontMatch runs FcFontRenderPrepare, which adds a shear FC_MATRIX when synthesizing oblique
+    // from an upright face. Detect that so we synthesize italic identically to FcFontSort.
+    FcMatrix *matrix = nullptr;
+    const bool synthesizedOblique =
+        FcPatternGetMatrix(matched.get(), FC_MATRIX, 0, &matrix) == FcResultMatch && matrix && matrix->xy != 0.0;
+    description.italic =
+        !synthesizedOblique && patternInteger(matched.get(), FC_SLANT, FC_SLANT_ROMAN) != FC_SLANT_ROMAN;
+    description.family = patternFamily(matched.get());
+    description.postScriptName = patternString(matched.get(), FC_POSTSCRIPT_NAME);
+    description.variations = patternString(matched.get(), FC_FONT_VARIATIONS);
+    description.synthesizesItalic = italic && !description.italic;
+    return description;
+}
+
 std::shared_ptr<const FaceSet> resolve(const FaceRequest &request, double pointSize) {
-    auto fallbacks =
-        fallbackList(request.kind == FamilyKind::Monospaced, request.weight, request.italic);
+    const bool monospaced = request.kind == FamilyKind::Monospaced;
     std::shared_ptr<const Face> primary;
+    std::shared_ptr<FallbackList> fallbacks;
     if (request.kind == FamilyKind::Named) {
         if (const auto description = namedDescription(request)) {
             primary = cachedFace(*description, pointSize);
         }
+    } else if (const auto description = systemMatchDescription(monospaced, request.weight, request.italic)) {
+        primary = cachedFace(*description, pointSize);
     }
-    for (size_t index = 0; !primary && index < fallbacks->size(); ++index) {
-        if (fallbacks->isColor(index)) {
-            continue;
+    if (!primary) {
+        fallbacks = fallbackList(monospaced, request.weight, request.italic);
+        for (size_t index = 0; !primary && index < fallbacks->size(); ++index) {
+            if (fallbacks->isColor(index)) {
+                continue;
+            }
+            auto description = fallbacks->description(index);
+            description.synthesizesItalic = request.italic && !description.italic;
+            primary = cachedFace(description, pointSize);
         }
-        auto description = fallbacks->description(index);
-        description.synthesizesItalic = request.italic && !description.italic;
-        primary = cachedFace(description, pointSize);
     }
-    return primary ? std::make_shared<ResolvedFaceSet>(std::move(primary), std::move(fallbacks), pointSize)
+    return primary ? std::make_shared<ResolvedFaceSet>(
+                         std::move(primary),
+                         std::move(fallbacks),
+                         monospaced,
+                         request.weight,
+                         request.italic,
+                         pointSize
+                     )
                    : nullptr;
 }
 
@@ -967,43 +1093,59 @@ std::optional<FaceRequest> lookUp(const std::string &name) {
     }
     return standardFace(name);
 }
+struct FaceSetKey {
+    FamilyKind kind = FamilyKind::System;
+    int weight = 400;
+    bool italic = false;
+    double opticalSize = 0;
+    std::string family;
+    std::string standIn;
+    std::string postScriptName;
+
+    bool operator==(const FaceSetKey &) const = default;
+};
+
+struct FaceSetKeyHash {
+    size_t operator()(const FaceSetKey &key) const noexcept {
+        size_t h = std::hash<int>{}(static_cast<int>(key.kind));
+        h ^= std::hash<int>{}(key.weight) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>{}(key.italic) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(std::bit_cast<uint64_t>(key.opticalSize)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(key.family) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(key.standIn) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(key.postScriptName) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
 } // namespace
 
 std::shared_ptr<const FaceSet> faceSet(const FaceRequest &request, double pointSize) {
-    struct Entry {
-        FaceRequest request;
-        std::shared_ptr<const FaceSet> faces;
-    };
     struct Cache {
         std::mutex mutex;
         // Faces with an optical size axis are kept per size, the others once at size zero.
-        std::map<double, std::vector<Entry>> sizes;
+        std::unordered_map<FaceSetKey, std::shared_ptr<const FaceSet>, FaceSetKeyHash> sets;
     };
     auto &cache = immortal<Cache>();
-    std::lock_guard lock(cache.mutex);
-    const auto find = [&](double size) -> std::shared_ptr<const FaceSet> {
-        const auto entries = cache.sizes.find(size);
-        if (entries == cache.sizes.end()) {
-            return nullptr;
-        }
-        for (const auto &entry : entries->second) {
-            if (entry.request == request) {
-                return entry.faces;
-            }
-        }
-        return nullptr;
+    FaceSetKey key{
+        request.kind, request.weight, request.italic, 0.0, request.family, request.standIn, request.postScriptName
     };
     const double opticalSize = std::round(pointSize * 2) / 2;
-    if (auto faces = find(0)) {
-        return faces;
-    }
-    if (auto faces = find(opticalSize)) {
-        return faces;
+    {
+        std::lock_guard lock(cache.mutex);
+        if (const auto found = cache.sets.find(key); found != cache.sets.end()) {
+            return found->second;
+        }
+        key.opticalSize = opticalSize;
+        if (const auto found = cache.sets.find(key); found != cache.sets.end()) {
+            return found->second;
+        }
     }
     auto faces = resolve(request, pointSize);
     if (faces) {
-        const bool sized = faces->primary()->hasOpticalSizeAxis();
-        cache.sizes[sized ? opticalSize : 0].push_back({request, faces});
+        key.opticalSize = faces->primary()->hasOpticalSizeAxis() ? opticalSize : 0.0;
+        std::lock_guard lock(cache.mutex);
+        auto [it, inserted] = cache.sets.emplace(std::move(key), std::move(faces));
+        return it->second;
     }
     return faces;
 }
@@ -1031,11 +1173,30 @@ std::optional<FaceRequest> requestForPostScriptName(std::string_view name) {
 }
 
 bool hasItalicFace(const FaceRequest &request) {
+    struct Cache {
+        std::mutex mutex;
+        std::unordered_map<std::string, bool> results;
+    };
+    const std::string key =
+        request.family + '\n' + request.standIn + '\n' + std::to_string(request.weight);
+    auto &cache = immortal<Cache>();
+    {
+        std::lock_guard lock(cache.mutex);
+        if (const auto found = cache.results.find(key); found != cache.results.end()) {
+            return found->second;
+        }
+    }
     auto italic = request;
     italic.italic = true;
     italic.postScriptName.clear();
     const auto description = namedDescription(italic);
-    return description && description->italic;
+    const bool result = description && description->italic;
+    std::lock_guard lock(cache.mutex);
+    if (cache.results.size() >= 512) {
+        cache.results.clear();
+    }
+    cache.results.emplace(key, result);
+    return result;
 }
 
 const std::string &userLanguage() {

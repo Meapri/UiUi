@@ -31,8 +31,10 @@ function(uiui_add_linux_symbols target)
     endif()
     add_custom_command(OUTPUT "${archive}"
         COMMAND "${Python3_EXECUTABLE}" "${outliner}" --output "${outlines}"
+            --weights "${UIUI_LINUX_SYMBOL_WEIGHTS}"
         COMMAND "${Python3_EXECUTABLE}" "${UIUI_LINUX_SYMBOLS_COMPILER}" "${manifest}"
             --symbols "${outlines}" --weights "${UIUI_LINUX_SYMBOL_WEIGHTS}" --output "${archive}"
+        COMMAND "${Python3_EXECUTABLE}" "${outliner}" --dedup-archive "${archive}"
         # The compiler leaves an unchanged archive alone.
         COMMAND "${CMAKE_COMMAND}" -E touch "${archive}"
         DEPENDS "${manifest}" ${drawings} "${outliner}" "${UIUI_LINUX_SYMBOLS_COMPILER}"

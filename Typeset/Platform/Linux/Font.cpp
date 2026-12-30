@@ -6,7 +6,11 @@
 #include "Typeset/Platform/Linux/LinuxFont.h"
 #include "Typeset/Source/Validation.h"
 #include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace typeset {
 using detail::freetype::FaceRequest;
@@ -46,6 +50,45 @@ Font::Storage systemStorage(FamilyKind kind, double pointSize, FontWeight weight
     storage.request.weight = openTypeWeight(weight);
     return storage;
 }
+
+struct SystemFontKey {
+    uint64_t sizeBits = 0;
+    uint8_t kind = 0;
+    uint8_t weight = 0;
+
+    bool operator==(const SystemFontKey &) const = default;
+};
+
+struct SystemFontKeyHash {
+    size_t operator()(const SystemFontKey &key) const noexcept {
+        return std::hash<uint64_t>{}(key.sizeBits) ^ (size_t(key.kind) << 1) ^ (size_t(key.weight) << 4);
+    }
+};
+
+std::shared_ptr<const Font::Storage> cachedSystemFont(FamilyKind kind, double pointSize, FontWeight weight) {
+    const double size = validPointSize(pointSize);
+    struct Cache {
+        std::mutex mutex;
+        std::unordered_map<SystemFontKey, std::shared_ptr<const Font::Storage>, SystemFontKeyHash> fonts;
+    };
+    static Cache *const cache = new Cache;
+    const SystemFontKey key{
+        std::bit_cast<uint64_t>(size), static_cast<uint8_t>(kind), static_cast<uint8_t>(weight)
+    };
+    {
+        std::lock_guard lock(cache->mutex);
+        if (const auto found = cache->fonts.find(key); found != cache->fonts.end()) {
+            return found->second;
+        }
+    }
+    auto storage = resolved(systemStorage(kind, size, weight));
+    std::lock_guard lock(cache->mutex);
+    if (cache->fonts.size() >= 512) {
+        cache->fonts.clear();
+    }
+    auto [it, inserted] = cache->fonts.emplace(key, std::move(storage));
+    return it->second;
+}
 } // namespace
 
 namespace detail::freetype {
@@ -56,7 +99,7 @@ Font withTabularFigures(const Font &font) {
 }
 
 Font monospacedSystemFont(double pointSize, FontWeight weight) {
-    return Font::Storage::font(resolved(systemStorage(FamilyKind::Monospaced, pointSize, weight)));
+    return Font::Storage::font(cachedSystemFont(FamilyKind::Monospaced, pointSize, weight));
 }
 } // namespace detail::freetype
 
@@ -65,7 +108,7 @@ Font::Font() : Font(system(17)) {}
 Font::Font(std::shared_ptr<const Storage> storage) : storage_(std::move(storage)) {}
 
 Font Font::system(double pointSize, FontWeight weight) {
-    return Font(resolved(systemStorage(FamilyKind::System, pointSize, weight)));
+    return Font(cachedSystemFont(FamilyKind::System, pointSize, weight));
 }
 
 std::optional<Font> Font::named(std::string_view postScriptName, double pointSize) {

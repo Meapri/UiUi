@@ -99,6 +99,8 @@ struct LinuxHost::State {
     std::shared_ptr<Responder> activeResponder;
     bool hasKeyboard = false;
     bool drawsPointer = false;
+    bool textInputPresenceDirty = true;
+    bool hasTextInputViews = false;
     wayland::EventLoop &loop;
 
     std::function<void()> closeHandler;
@@ -107,6 +109,12 @@ struct LinuxHost::State {
 
     explicit State(wayland::EventLoop &eventLoop)
         : scrollPause(eventLoop, [this] { endScroll(); }), loop(eventLoop) {}
+
+    ~State() {
+        if (scene && scene->layer()) {
+            scene->layer()->removeRenderingObserver(this);
+        }
+    }
 
     void wake() const {
         if (surface) {
@@ -193,6 +201,7 @@ struct LinuxHost::State {
         frame.buttonMask =
             kind == PointerKind::Mouse ? static_cast<EventButtonMask>(buttons) : EventButtonMask::None;
         frame.modifierFlags = static_cast<KeyModifierFlags>(modifiers);
+        frame.contacts.reserve(contacts.size());
         for (auto &entry : contacts) {
             if (entry.pointer != pointer) {
                 entry.contact.phase = PointerPhase::Moved;
@@ -260,7 +269,7 @@ struct LinuxHost::State {
     }
 
     // Follows the first responder; called after everything that can move it or its caret.
-    void syncText() {
+    void syncText(bool notifyUnchanged = true) {
         const auto keyWindow = scene->keyWindow();
         auto responder = keyWindow ? keyWindow->firstResponder() : nullptr;
         if (!dynamic_cast<wayland::TextInputClient *>(responder.get())) {
@@ -269,7 +278,7 @@ struct LinuxHost::State {
         if (responder != textResponder) {
             const auto previous = std::exchange(textResponder, std::move(responder));
             surface->setTextInputClient(textClient());
-        } else if (textResponder) {
+        } else if (notifyUnchanged && textResponder) {
             surface->textInputStateDidChange();
         }
         syncActiveText();
@@ -294,9 +303,34 @@ struct LinuxHost::State {
         syncActiveText();
     }
 
+    static bool subtreeHasTextInput(const View &root) {
+        if (dynamic_cast<const wayland::TextInputClient *>(&root) != nullptr) {
+            return true;
+        }
+        const auto client = root.layer();
+        const auto outer = root.outermostLayer();
+        if (client->sublayers().empty() && (outer == client || outer->sublayers().size() <= 1)) {
+            return false;
+        }
+        for (const auto &child : root.allSubviews()) {
+            if (subtreeHasTextInput(*child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The I-beam over text, the arrow elsewhere, unless UiUi draws the pointer itself.
     void updateCursor(wayland::Point location) {
         if (drawsPointer) {
+            return;
+        }
+        if (textInputPresenceDirty) {
+            hasTextInputViews = window && subtreeHasTextInput(*window);
+            textInputPresenceDirty = false;
+        }
+        if (!hasTextInputViews) {
+            surface->setCursor(wayland::CursorShape::Default);
             return;
         }
         bool overText = false;
@@ -361,6 +395,11 @@ void LinuxHost::start(const RootViewControllerFactory &makeRootViewController, w
     });
     state.renderer->setLayer(state.scene->layer());
     state.renderer->setRedrawHandler([&state] { state.wake(); });
+    state.scene->layer()->addRenderingObserver(&state, [&state](ipr::Layer &, ipr::LayerChange change) {
+        if (change == ipr::LayerChange::Hierarchy || change == ipr::LayerChange::Attachment) {
+            state.textInputPresenceDirty = true;
+        }
+    });
     if (makeRootViewController) {
         state.controller = makeRootViewController();
         if (state.controller) {
@@ -498,9 +537,15 @@ bool LinuxHost::surfaceUpdate(wayland::LinuxSurface &surface, const wayland::Fra
     state.lastTarget = std::max(state.lastTarget, frame.timestamp + frame.refreshInterval);
     guarded("Frame", [&] {
         state.scene->update(UpdateInfo{frame.timestamp, state.lastTarget});
-        for (const auto &window : state.scene->windows()) {
-            if (window->windowScene() == state.scene) {
-                window->layoutIfNeeded();
+        const auto &sublayers = state.scene->layer()->sublayers();
+        if (sublayers.size() == 1 && sublayers[0] == state.window->outermostLayer() &&
+            state.window->windowScene() == state.scene) {
+            state.window->layoutIfNeeded();
+        } else {
+            for (const auto &window : state.scene->windows()) {
+                if (window->windowScene() == state.scene) {
+                    window->layoutIfNeeded();
+                }
             }
         }
     });
@@ -509,9 +554,13 @@ bool LinuxHost::surfaceUpdate(wayland::LinuxSurface &surface, const wayland::Fra
         const bool available = state.usesCompositorGlass && surface.canUseCompositorGlass() &&
                                client.state() != wayland::LumenGlassClient::State::Unavailable;
         if (available && !surface.isMapped()) {
-            client.expectCards(state.glass.collect(*state.scene, GlassCollector::Include::Invisible));
+            client.expectCards(state.glass.collectView(*state.scene, GlassCollector::Include::Invisible));
         }
-        client.setCards(available ? state.glass.collect(*state.scene) : std::vector<wayland::GlassCard>{});
+        if (available) {
+            client.setCards(state.glass.collectView(*state.scene));
+        } else {
+            client.setCards(std::span<const wayland::GlassCard>{});
+        }
         state.glass.apply(client);
     });
     state.syncText();
@@ -542,7 +591,8 @@ void LinuxHost::surfaceDidHide(wayland::LinuxSurface &) {
     state_->endHover();
     state_->setHasKeyboard(false);
     // Whoever draws it the next time is decided before the next first frame.
-    state_->glass.showAll();
+    // Trim expired entries and transient collector caches while preserving live card IDs/profiles.
+    state_->glass.trim();
 }
 
 void LinuxHost::surfacePointer(wayland::LinuxSurface &, const wayland::PointerInput &event) {
@@ -579,6 +629,11 @@ void LinuxHost::surfacePointer(wayland::LinuxSurface &, const wayland::PointerIn
             } else {
                 state.hover(event, false);
                 state.updateCursor(event.location);
+                if (event.kind == Kind::Motion) {
+                    state.syncText(false);
+                    state.wake();
+                    return;
+                }
             }
             break;
         case Kind::Leave:

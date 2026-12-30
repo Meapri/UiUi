@@ -126,8 +126,11 @@ class EventLoop {
     uint32_t participantEvents_ = 0;
     uint64_t nextId_ = 2;
     std::map<uint64_t, std::shared_ptr<Entry>> entries_;
+    size_t sourceCount_ = 0;
+    std::vector<std::pair<uint64_t, std::shared_ptr<Entry>>> pendingSources_;
     std::mutex postedMutex_;
     std::vector<std::function<void()>> posted_;
+    std::vector<std::function<void()>> runningPosted_;
     std::thread::id thread_;
     bool quitting_ = false;
     int exitCode_ = 0;

@@ -66,6 +66,9 @@ uint64_t EventLoop::add(Entry entry) {
     if (epoll_ctl(epoll_, EPOLL_CTL_ADD, entry.fd, &event) < 0) {
         fail("epoll_ctl");
     }
+    if (entry.source) {
+        ++sourceCount_;
+    }
     entries_.emplace(id, std::make_shared<Entry>(std::move(entry)));
     return id;
 }
@@ -74,6 +77,9 @@ void EventLoop::remove(uint64_t id) {
     const auto found = entries_.find(id);
     if (found == entries_.end()) {
         return;
+    }
+    if (found->second->source) {
+        --sourceCount_;
     }
     // The owner may have closed the descriptor already, which removed it from the set.
     epoll_ctl(epoll_, EPOLL_CTL_DEL, found->second->fd, nullptr);
@@ -120,14 +126,24 @@ void EventLoop::post(std::function<void()> task) {
 
 bool EventLoop::runPosted() {
     std::vector<std::function<void()>> tasks;
+    tasks.swap(runningPosted_);
     {
         const std::lock_guard lock(postedMutex_);
+        if (posted_.empty()) {
+            runningPosted_.swap(tasks);
+            return false;
+        }
         tasks.swap(posted_);
     }
+    const bool ran = !tasks.empty();
     for (auto &task : tasks) {
         task();
     }
-    return !tasks.empty();
+    tasks.clear();
+    if (runningPosted_.empty()) {
+        runningPosted_.swap(tasks);
+    }
+    return ran;
 }
 
 void EventLoop::quit(int code) {
@@ -155,17 +171,20 @@ void EventLoop::iterate(std::optional<Nanoseconds> limit) {
     if (limit) {
         deadline = monotonicNow() + *limit;
     }
-    for (auto &[id, entry] : entries_) {
-        if (!entry->source) {
-            continue;
-        }
-        if (const uint32_t events = entry->source->events(); events != entry->events) {
-            epoll_event event{.events = events, .data = {.u64 = id}};
-            epoll_ctl(epoll_, EPOLL_CTL_MOD, entry->fd, &event);
-            entry->events = events;
-        }
-        if (const auto wanted = entry->source->deadline(); wanted && (!deadline || *wanted < *deadline)) {
-            deadline = wanted;
+    if (sourceCount_ > 0) {
+        for (auto &[id, entry] : entries_) {
+            if (!entry->source) {
+                continue;
+            }
+            if (const uint32_t events = entry->source->events(); events != entry->events) {
+                epoll_event event{.events = events, .data = {.u64 = id}};
+                epoll_ctl(epoll_, EPOLL_CTL_MOD, entry->fd, &event);
+                entry->events = events;
+            }
+            if (const auto wanted = entry->source->deadline();
+                wanted && (!deadline || *wanted < *deadline)) {
+                deadline = wanted;
+            }
         }
     }
 
@@ -215,7 +234,8 @@ void EventLoop::iterate(std::optional<Nanoseconds> limit) {
         fail("epoll_pwait2");
     }
 
-    std::vector<uint64_t> dispatched;
+    std::array<uint64_t, 16> dispatched;
+    size_t dispatchedCount = 0;
     for (int index = 0; index < count; ++index) {
         const auto &event = ready[static_cast<size_t>(index)];
         if (event.data.u64 == kWakeId) {
@@ -228,7 +248,7 @@ void EventLoop::iterate(std::optional<Nanoseconds> limit) {
             continue; // The connection's, or removed by an earlier handler.
         }
         const auto entry = found->second;
-        dispatched.push_back(event.data.u64);
+        dispatched[dispatchedCount++] = event.data.u64;
         if (entry->source) {
             entry->source->dispatch(event.events);
         } else {
@@ -237,18 +257,27 @@ void EventLoop::iterate(std::optional<Nanoseconds> limit) {
     }
 
     // Sources whose deadline passed without an event.
-    std::vector<std::pair<uint64_t, std::shared_ptr<Entry>>> sources;
-    for (const auto &item : entries_) {
-        if (item.second->source && std::ranges::find(dispatched, item.first) == dispatched.end()) {
-            sources.push_back(item);
+    if (sourceCount_ > 0) {
+        std::vector<std::pair<uint64_t, std::shared_ptr<Entry>>> sources;
+        sources.swap(pendingSources_);
+        sources.clear();
+        const auto dispatchedEnd = dispatched.begin() + static_cast<std::ptrdiff_t>(dispatchedCount);
+        for (const auto &item : entries_) {
+            if (item.second->source && std::find(dispatched.begin(), dispatchedEnd, item.first) == dispatchedEnd) {
+                sources.push_back(item);
+            }
         }
-    }
-    for (const auto &[id, entry] : sources) {
-        if (!entries_.contains(id)) {
-            continue;
+        for (const auto &[id, entry] : sources) {
+            if (!entries_.contains(id)) {
+                continue;
+            }
+            if (const auto wanted = entry->source->deadline(); wanted && *wanted <= monotonicNow()) {
+                entry->source->dispatch(0);
+            }
         }
-        if (const auto wanted = entry->source->deadline(); wanted && *wanted <= monotonicNow()) {
-            entry->source->dispatch(0);
+        sources.clear();
+        if (pendingSources_.empty()) {
+            pendingSources_.swap(sources);
         }
     }
 }

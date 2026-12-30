@@ -50,6 +50,7 @@ struct WaylandApp::Impl final : EventLoop::Participant {
     std::unique_ptr<Seat> seat;
     uint32_t seatName = 0;
     std::vector<LinuxSurface::State *> surfaces;
+    std::vector<LinuxSurface::State *> pumpScratch;
     std::function<void()> outputsChanged;
     std::string error;
     bool writable = true;

@@ -109,14 +109,22 @@ struct LinuxTextField::Line {
     std::shared_ptr<const StringLayout> layout;
     double width = 0;
     double ascent = 0;
+    mutable std::optional<size_t> cachedCaretOffset;
+    mutable std::optional<double> cachedCaretX;
 
     // The caret's position at an offset; nothing inside a composed character.
     std::optional<double> caretX(size_t offset) const {
         if (text.empty() || !layout) {
             return 0;
         }
+        if (cachedCaretOffset && *cachedCaretOffset == offset) {
+            return cachedCaretX;
+        }
         const auto offsets = layout->typesetLayout().caretOffsets(0, toUtf16(text, offset));
-        return offsets ? std::optional(offsets->primary) : std::nullopt;
+        const auto result = offsets ? std::optional(offsets->primary) : std::nullopt;
+        cachedCaretOffset = offset;
+        cachedCaretX = result;
+        return result;
     }
 
     double x(size_t offset) const {
@@ -344,10 +352,15 @@ std::pair<size_t, size_t> LinuxTextField::unitAt(double x) const {
 // ---- Editing ----
 
 void LinuxTextField::setSelection(size_t anchor, size_t caret) {
+    const bool hadPreedit = !preedit_.empty();
     endComposition();
-    anchor_ = floorToCharacter(text_, anchor);
-    caret_ = floorToCharacter(text_, caret);
-    setNeedsLayout();
+    const size_t nextAnchor = floorToCharacter(text_, anchor);
+    const size_t nextCaret = floorToCharacter(text_, caret);
+    if (hadPreedit || anchor_ != nextAnchor || caret_ != nextCaret) {
+        anchor_ = nextAnchor;
+        caret_ = nextCaret;
+        setNeedsLayout();
+    }
     wakeCaret();
 }
 
@@ -636,7 +649,9 @@ void LinuxTextField::layoutSubviews() {
         const double height = area.size.height;
         parts.placeholder->setFrame({0, top, area.size.width, height});
         parts.placeholder->setHidden(!current.text.empty());
-        parts.label->setText(current.text);
+        if (parts.label->text() != current.text) {
+            parts.label->setText(current.text);
+        }
         parts.label->setFrame({-scroll_, top, std::ceil(current.width) + kCaretWidth, height});
 
         const auto place = [&](const std::shared_ptr<View> &view, size_t begin, size_t end, double y, double h) {
@@ -667,7 +682,13 @@ void LinuxTextField::updateColors() {
 
 void LinuxTextField::traitCollectionDidChange(const TraitCollection &previous) {
     View::traitCollectionDidChange(previous);
-    line_.reset();
+    const auto &current = traitCollection();
+    if (previous.displayScale != current.displayScale ||
+        previous.preferredContentSizeCategory != current.preferredContentSizeCategory ||
+        previous.legibilityWeight != current.legibilityWeight ||
+        previous.layoutDirection != current.layoutDirection) {
+        line_.reset();
+    }
     updateColors();
     setNeedsLayout();
 }
@@ -684,15 +705,16 @@ bool LinuxTextField::isCaretBlinking() const {
 }
 
 bool LinuxTextField::isVisibleOnScreen() const {
-    if (!window()) {
-        return false;
-    }
+    bool inWindow = false;
     for (std::shared_ptr<const View> view = shared_from_this(); view; view = view->superview()) {
         if (view->isHidden() || view->alpha() == 0) {
             return false;
         }
+        if (dynamic_cast<const Window *>(view.get()) != nullptr) {
+            inWindow = true;
+        }
     }
-    return true;
+    return inWindow;
 }
 
 void LinuxTextField::wakeCaret() {

@@ -63,20 +63,24 @@ double flushFactor(TextAlignment alignment) {
 
 // Appends the UTF-16 form of valid UTF-8; false for malformed input.
 bool appendUTF16(std::string_view text, std::u16string &out) {
-    for (size_t index = 0; index < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[index]);
+    out.reserve(out.size() + text.size());
+    size_t index = 0;
+    const size_t size = text.size();
+    const char *const data = text.data();
+    while (index < size) {
+        const auto lead = static_cast<unsigned char>(data[index]);
         if (lead < 0x80) {
             out.push_back(static_cast<char16_t>(lead));
             ++index;
             continue;
         }
         const size_t count = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : 1;
-        if (lead < 0xC2 || lead > 0xF4 || count >= text.size() - index) {
+        if (lead < 0xC2 || lead > 0xF4 || count >= size - index) {
             return false;
         }
         char32_t code = lead & (0x3Fu >> count);
         for (size_t offset = 1; offset <= count; ++offset) {
-            const auto next = static_cast<unsigned char>(text[index + offset]);
+            const auto next = static_cast<unsigned char>(data[index + offset]);
             if ((next & 0xC0) != 0x80) {
                 return false;
             }
@@ -232,34 +236,71 @@ struct Target {
         const int firstRow = static_cast<int>(std::max(0.0, -top));
         const int lastColumn = static_cast<int>(std::min<double>(bitmap.width, width - left));
         const int lastRow = static_cast<int>(std::min<double>(bitmap.height, height - top));
-        const int bytes = bitmap.color ? 4 : 1;
+        if (bitmap.color) {
+            for (int row = firstRow; row < lastRow; ++row) {
+                const uint8_t *source =
+                    bitmap.pixels.data() + (ptrdiff_t(row) * bitmap.width + firstColumn) * 4;
+                uint8_t *pixel =
+                    pixels.data() +
+                    (static_cast<size_t>(top + row) * region.width + static_cast<size_t>(left + firstColumn)) * 4;
+                for (int column = firstColumn; column < lastColumn; ++column, source += 4, pixel += 4) {
+                    const uint32_t v0 = divideBy255(source[0] * ink.alpha);
+                    const uint32_t v1 = divideBy255(source[1] * ink.alpha);
+                    const uint32_t v2 = divideBy255(source[2] * ink.alpha);
+                    const uint32_t v3 = divideBy255(source[3] * ink.alpha);
+                    if (pixel[3] == 0) {
+                        pixel[0] = static_cast<uint8_t>(v0);
+                        pixel[1] = static_cast<uint8_t>(v1);
+                        pixel[2] = static_cast<uint8_t>(v2);
+                        pixel[3] = static_cast<uint8_t>(v3);
+                    } else {
+                        const uint32_t remaining = 255 - v3;
+                        pixel[0] = static_cast<uint8_t>(v0 + divideBy255(pixel[0] * remaining));
+                        pixel[1] = static_cast<uint8_t>(v1 + divideBy255(pixel[1] * remaining));
+                        pixel[2] = static_cast<uint8_t>(v2 + divideBy255(pixel[2] * remaining));
+                        pixel[3] = static_cast<uint8_t>(v3 + divideBy255(pixel[3] * remaining));
+                    }
+                }
+            }
+            return;
+        }
+        const uint8_t inkB = static_cast<uint8_t>(ink.blue);
+        const uint8_t inkG = static_cast<uint8_t>(ink.green);
+        const uint8_t inkR = static_cast<uint8_t>(ink.red);
+        const uint8_t inkA = static_cast<uint8_t>(ink.alpha);
         for (int row = firstRow; row < lastRow; ++row) {
-            const uint8_t *source =
-                bitmap.pixels.data() + (ptrdiff_t(row) * bitmap.width + firstColumn) * bytes;
+            const uint8_t *source = bitmap.pixels.data() + ptrdiff_t(row) * bitmap.width + firstColumn;
             uint8_t *pixel =
                 pixels.data() +
                 (static_cast<size_t>(top + row) * region.width + static_cast<size_t>(left + firstColumn)) * 4;
-            for (int column = firstColumn; column < lastColumn; ++column, source += bytes, pixel += 4) {
-                uint32_t values[4];
-                if (bitmap.color) {
-                    for (int channel = 0; channel < 4; ++channel) {
-                        values[channel] = divideBy255(source[channel] * ink.alpha);
-                    }
-                } else {
-                    const uint32_t coverage = *source;
-                    if (coverage == 0) {
-                        continue;
-                    }
-                    values[0] = divideBy255(ink.blue * coverage);
-                    values[1] = divideBy255(ink.green * coverage);
-                    values[2] = divideBy255(ink.red * coverage);
-                    values[3] = divideBy255(ink.alpha * coverage);
+            for (int column = firstColumn; column < lastColumn; ++column, ++source, pixel += 4) {
+                const uint32_t coverage = *source;
+                if (coverage == 0) {
+                    continue;
                 }
-                const uint32_t remaining = 255 - values[3];
-                for (int channel = 0; channel < 4; ++channel) {
-                    pixel[channel] =
-                        static_cast<uint8_t>(values[channel] + divideBy255(pixel[channel] * remaining));
+                if (pixel[3] == 0) {
+                    if (coverage == 255) {
+                        pixel[0] = inkB;
+                        pixel[1] = inkG;
+                        pixel[2] = inkR;
+                        pixel[3] = inkA;
+                    } else {
+                        pixel[0] = static_cast<uint8_t>(divideBy255(ink.blue * coverage));
+                        pixel[1] = static_cast<uint8_t>(divideBy255(ink.green * coverage));
+                        pixel[2] = static_cast<uint8_t>(divideBy255(ink.red * coverage));
+                        pixel[3] = static_cast<uint8_t>(divideBy255(ink.alpha * coverage));
+                    }
+                    continue;
                 }
+                const uint32_t v0 = divideBy255(ink.blue * coverage);
+                const uint32_t v1 = divideBy255(ink.green * coverage);
+                const uint32_t v2 = divideBy255(ink.red * coverage);
+                const uint32_t v3 = divideBy255(ink.alpha * coverage);
+                const uint32_t remaining = 255 - v3;
+                pixel[0] = static_cast<uint8_t>(v0 + divideBy255(pixel[0] * remaining));
+                pixel[1] = static_cast<uint8_t>(v1 + divideBy255(pixel[1] * remaining));
+                pixel[2] = static_cast<uint8_t>(v2 + divideBy255(pixel[2] * remaining));
+                pixel[3] = static_cast<uint8_t>(v3 + divideBy255(pixel[3] * remaining));
             }
         }
     }
@@ -448,9 +489,35 @@ struct TextLayout::Storage {
         return width;
     }
 
+    // True when cutting `paragraph` to [start, end) needs no reshaping at either edge.
+    static bool isRangeSafeToBreak(const Paragraph &paragraph, size_t start, size_t end) {
+        for (const auto &run : paragraph.runs) {
+            if (run.start >= end) {
+                break;
+            }
+            if (run.end > start) {
+                if (start > run.start && !detail::freetype::isSafeToBreak(run, start)) {
+                    return false;
+                }
+                if (end < run.end && !detail::freetype::isSafeToBreak(run, end)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Places runs given in logical order from the line's origin.
     Line place(std::vector<ShapedRun> line, bool keepsCells) {
         Line result;
+        size_t totalGlyphs = 0;
+        for (const auto &run : line) {
+            totalGlyphs += run.glyphs.size();
+        }
+        result.glyphs.reserve(totalGlyphs);
+        if (keepsCells) {
+            result.cells.reserve(totalGlyphs);
+        }
         reorder(line);
         for (const auto &run : line) {
             placeRun(run, result.width, result, keepsCells);
@@ -648,11 +715,33 @@ struct TextLayout::Storage {
     void draw(const Line &line, double originX, double originY, double scale, Target &target) const {
         // Baselines sit on whole pixels, so the letters of a line share crisp edges.
         const double baseline = snapped(originY * scale);
+        struct BatchContext {
+            Target *target;
+            const Ink *ink;
+        };
+        const auto blitGlyph = [](const GlyphBitmap &bitmap, const Face::GlyphDrawItem &item, void *ctx) {
+            auto *batch = static_cast<BatchContext *>(ctx);
+            batch->target->draw(bitmap, item.column, item.y, *batch->ink);
+        };
+        Face::GlyphDrawItem batch[64];
+        size_t batchCount = 0;
+        const Face *batchFace = nullptr;
+        double batchPixelSize = 0;
         size_t inkRun = SIZE_MAX;
         Ink ink({});
         double pixelSize = 0;
+        const auto flushBatch = [&]() {
+            if (batchCount > 0) {
+                BatchContext ctx{&target, &ink};
+                batchFace->drawCachedGlyphs(
+                    std::span<const Face::GlyphDrawItem>(batch, batchCount), batchPixelSize, blitGlyph, &ctx
+                );
+                batchCount = 0;
+            }
+        };
         for (const auto &glyph : line.glyphs) {
             if (glyph.attributes != inkRun) {
+                flushBatch();
                 inkRun = glyph.attributes;
                 const auto &style = *runs[inkRun].attributes;
                 ink = Ink(style.foregroundColor);
@@ -664,6 +753,7 @@ struct TextLayout::Storage {
             const double x = (originX + glyph.x) * scale;
             const double y = baseline - snapped(glyph.y * scale);
             if (pixelSize > Face::maximumCachedPixelSize) {
+                flushBatch();
                 const int clip[4] = {
                     static_cast<int>(target.region.x),
                     static_cast<int>(target.region.y),
@@ -688,10 +778,14 @@ struct TextLayout::Storage {
                 column = std::floor(quarters / 4);
                 phase = static_cast<int>(quarters - column * 4);
             }
-            if (const auto bitmap = glyph.face->glyph(glyph.index, pixelSize, phase)) {
-                target.draw(*bitmap, column, y, ink);
+            if (batchCount == 64 || (batchCount > 0 && (glyph.face != batchFace || pixelSize != batchPixelSize))) {
+                flushBatch();
             }
+            batchFace = glyph.face;
+            batchPixelSize = pixelSize;
+            batch[batchCount++] = {glyph.index, phase, column, y};
         }
+        flushBatch();
     }
 };
 
@@ -766,8 +860,11 @@ TextLayout::create(const AttributedString &string, const LayoutConstraints &cons
                 lineEnd = storage->breakLine(lineStart, contentsEnd, available, style.lineBreakMode);
                 // Letters shaped apart from the next line can be a little wider than measured.
                 for (int attempt = 0; attempt < 4 && lineEnd < contentsEnd; ++attempt) {
-                    std::vector<ShapedRun> runs;
                     const size_t contentEnd = storage->trimmedEnd(lineStart, lineEnd);
+                    if (Storage::isRangeSafeToBreak(paragraphs.back(), lineStart, contentEnd)) {
+                        break;
+                    }
+                    std::vector<ShapedRun> runs;
                     storage->appendRuns(runs, paragraphs.back(), lineStart, contentEnd);
                     const double excess = Storage::widthOf(runs) - available;
                     if (excess <= tolerance) {
@@ -840,7 +937,7 @@ TextLayout::create(const AttributedString &string, const LayoutConstraints &cons
     storage->overflowing = leftOver;
     for (size_t index = 0; index < visible; ++index) {
         const BrokenLine &line = broken[index];
-        const Paragraph &paragraph = paragraphs[line.paragraph];
+        Paragraph &paragraph = paragraphs[line.paragraph];
         const auto &style = storage->attributesAt(line.start).paragraphStyle;
         const double indent = line.firstInParagraph ? style.firstLineHeadIndent : style.headIndent;
         const double flush = flushFactor(style.alignment);
@@ -850,13 +947,19 @@ TextLayout::create(const AttributedString &string, const LayoutConstraints &cons
         std::vector<ShapedRun> runs;
         if (index + 1 < visible || !leftOver ||
             (!truncates(style.lineBreakMode) && style.lineBreakMode != LineBreakMode::Clipping)) {
-            storage->appendRuns(runs, paragraph, line.start, line.contentEnd);
+            const bool wholeParagraph =
+                line.firstInParagraph && line.lastInParagraph && line.contentEnd == paragraph.contentsEnd;
+            if (wholeParagraph) {
+                runs = std::move(paragraph.runs);
+            } else {
+                storage->appendRuns(runs, paragraph, line.start, line.contentEnd);
+            }
             if (style.alignment == TextAlignment::Justified && !line.lastInParagraph) {
                 storage->justify(runs, width - indent);
             }
             Line placed = storage->place(std::move(runs), true);
             const size_t spacesEnd = std::min(line.end, paragraph.contentsEnd);
-            if (line.contentEnd < spacesEnd) {
+            if (!wholeParagraph && line.contentEnd < spacesEnd) {
                 storage->placeTrailingSpaces(paragraph, line.contentEnd, spacesEnd, placed);
             }
             metric.width = placed.width;

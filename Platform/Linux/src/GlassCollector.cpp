@@ -51,151 +51,405 @@ void setCorner(wayland::GlassCard &card, double radius, ipr::CornerCurve curve) 
 }
 
 // Whether the layer itself may put pixels on the surface.
-bool draws(const ipr::Layer &layer) {
-    return layer.content() || layer.backgroundColor().alpha > 0 || layer.shadowOpacity() > 0 ||
-           typeid(layer) != typeid(ipr::Layer);
+bool draws(const ipr::Layer &layer, bool isSubclass) {
+    return layer.content() || layer.backgroundColor().alpha > 0 || layer.shadowOpacity() > 0 || isSubclass;
+}
+
+template <typename Fn>
+void forEachSublayer(const View &view, Fn &&fn) {
+    const auto client = view.layer();
+    const auto outer = view.outermostLayer();
+    if (outer == client) {
+        for (const auto &child : client->sublayers()) {
+            fn(child);
+        }
+        return;
+    }
+    for (const auto &child : outer->sublayers()) {
+        if (child == client) {
+            for (const auto &inner : client->sublayers()) {
+                fn(inner);
+            }
+        } else {
+            fn(child);
+        }
+    }
+}
+
+ipr::Transform3D outermostGeometryTransform(const View &view, bool presented) {
+    const auto outer = view.outermostLayer();
+    if (presented) {
+        return outer->geometryTransform();
+    }
+    const auto model = view.transform();
+    if (model == outer->transform()) {
+        return outer->geometryTransform();
+    }
+    if (!outer->flipsHorizontalAxis()) {
+        return model;
+    }
+    return ipr::Layer::horizontallyFlippedTransform(
+        model, outer->bounds().size.width, outer->anchorPoint().x
+    );
 }
 } // namespace
 
-struct GlassCollector::Walk {
-    std::shared_ptr<View> window;
-    // In scene points.
-    ipr::Rect surface;
-    bool includesInvisible = false;
-    // What was drawn before the view being visited, in scene points.
-    std::vector<ipr::Rect> drawn;
-    std::vector<wayland::GlassCard> cards;
+GlassCollector::~GlassCollector() {
+    detachObserver();
+}
 
-    void addDrawn(const ipr::Rect &rect, const std::optional<ipr::Rect> &clip) {
-        const auto visible = intersection(clip ? intersection(rect, *clip) : rect, surface);
-        if (!isEmpty(visible)) {
-            drawn.push_back(visible);
+void GlassCollector::detachObserver() {
+    if (const auto layer = observedLayer_.lock()) {
+        layer->removeRenderingObserver(this);
+    }
+    observedLayer_.reset();
+}
+
+void GlassCollector::observeScene(const WindowScene &scene) {
+    const auto sceneLayer = scene.layer();
+    if (observedLayer_.lock() == sceneLayer) {
+        return;
+    }
+    detachObserver();
+    observedLayer_ = sceneLayer;
+    hierarchyDirty_ = true;
+    effectsDirty_ = true;
+    if (sceneLayer) {
+        sceneLayer->addRenderingObserver(this, [this](ipr::Layer &, ipr::LayerChange change) {
+            if (change == ipr::LayerChange::Hierarchy || change == ipr::LayerChange::Attachment) {
+                hierarchyDirty_ = true;
+                effectsDirty_ = true;
+            } else if (change == ipr::LayerChange::Filters || change == ipr::LayerChange::Content) {
+                effectsDirty_ = true;
+            }
+        });
+    }
+}
+
+void GlassCollector::refreshNodeEffect(Node &node, const VisualEffectView &glass) {
+    const auto effect = glass.effect();
+    node.hasAnyEffect = effect != nullptr;
+    const auto *glassEffect = dynamic_cast<const GlassEffect *>(effect.get());
+    if (glassEffect && !glassEffect->tintColor()) {
+        node.isUntintedGlass = true;
+        node.defaultProfile = glassEffect->style() == GlassEffectStyle::Clear
+                                  ? wayland::GlassProfile::Clear
+                                  : wayland::GlassProfile::Regular;
+    } else {
+        node.isUntintedGlass = false;
+        node.defaultProfile = wayland::GlassProfile::Regular;
+    }
+}
+
+uint32_t GlassCollector::buildNode(const std::shared_ptr<View> &view, const View *parent, bool isWindow) {
+    const uint32_t myIndex = static_cast<uint32_t>(nodes_.size());
+    nodes_.emplace_back();
+    {
+        auto &node = nodes_[myIndex];
+        node.view = view;
+        node.glass = dynamic_cast<VisualEffectView *>(view.get());
+        if (node.glass) {
+            hasAnyGlass_ = true;
+            refreshNodeEffect(node, *node.glass);
+        }
+        const auto client = view->layer();
+        const auto outer = view->outermostLayer();
+        node.layerIsSubclass = typeid(*client) != typeid(ipr::Layer);
+        node.isWindow = isWindow;
+        node.isPrivateChild = parent != nullptr && outer->superlayer() == parent->outermostLayer().get() &&
+                              parent->outermostLayer() != parent->layer();
+    }
+
+    const auto client = view->layer();
+    const auto outer = view->outermostLayer();
+    const bool hasSublayers =
+        !client->sublayers().empty() || (outer != client && outer->sublayers().size() > 1);
+    if (!hasSublayers) {
+        return myIndex;
+    }
+
+    const auto subviews = view->allSubviews();
+    uint32_t lastChild = kNone;
+    forEachSublayer(*view, [&](const std::shared_ptr<ipr::Layer> &sublayer) {
+        uint32_t childIndex = kNone;
+        const auto subview =
+            std::ranges::find(subviews, sublayer, [](const auto &child) { return child->outermostLayer(); });
+        if (subview != subviews.end()) {
+            childIndex = buildNode(*subview, view.get(), false);
+        } else {
+            childIndex = static_cast<uint32_t>(nodes_.size());
+            nodes_.emplace_back();
+            nodes_[childIndex].sublayer = sublayer;
+        }
+        if (lastChild == kNone) {
+            nodes_[myIndex].firstChild = childIndex;
+        } else {
+            nodes_[lastChild].nextSibling = childIndex;
+        }
+        lastChild = childIndex;
+    });
+    return myIndex;
+}
+
+void GlassCollector::rebuildHierarchy(const WindowScene &scene) {
+    nodes_.clear();
+    windowRoots_.clear();
+    hasAnyGlass_ = false;
+    for (const auto &window : scene.windows()) {
+        windowRoots_.push_back(buildNode(window, nullptr, true));
+    }
+}
+
+std::optional<GlassCollector::Affine2D>
+GlassCollector::Affine2D::fromLayer(const ipr::Layer &layer, const ipr::Transform3D &transform) {
+    if (!transform.isAffine()) {
+        return std::nullopt;
+    }
+    const double det = transform.m11 * transform.m22 - transform.m12 * transform.m21;
+    if (!std::isfinite(det) || std::abs(det) < 1e-12) {
+        return std::nullopt;
+    }
+    const auto anchor = layer.anchor();
+    const auto position = layer.position();
+    const Affine2D result{
+        .a = transform.m11,
+        .b = transform.m12,
+        .c = transform.m21,
+        .d = transform.m22,
+        .tx = transform.m41 + position.x - anchor.x * transform.m11 - anchor.y * transform.m21,
+        .ty = transform.m42 + position.y - anchor.x * transform.m12 - anchor.y * transform.m22,
+    };
+    if (!std::isfinite(result.tx) || !std::isfinite(result.ty)) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+GlassCollector::Affine2D
+GlassCollector::Affine2D::compose(const Affine2D &parent, const Affine2D &child) {
+    return {
+        .a = parent.a * child.a + parent.c * child.b,
+        .b = parent.b * child.a + parent.d * child.b,
+        .c = parent.a * child.c + parent.c * child.d,
+        .d = parent.b * child.c + parent.d * child.d,
+        .tx = parent.a * child.tx + parent.c * child.ty + parent.tx,
+        .ty = parent.b * child.tx + parent.d * child.ty + parent.ty,
+    };
+}
+
+std::optional<ipr::Point> GlassCollector::Affine2D::apply(double x, double y) const {
+    const double rx = a * x + c * y + tx;
+    const double ry = b * x + d * y + ty;
+    if (!std::isfinite(rx) || !std::isfinite(ry)) {
+        return std::nullopt;
+    }
+    return ipr::Point{rx, ry};
+}
+
+void GlassCollector::addDrawn(const ipr::Rect &rect, const std::optional<ipr::Rect> &clip) {
+    const auto visible = intersection(clip ? intersection(rect, *clip) : rect, surface_);
+    if (!isEmpty(visible)) {
+        drawn_.push_back(visible);
+    }
+}
+
+std::span<const wayland::GlassCard> GlassCollector::collectView(const WindowScene &scene, Include include) {
+    observeScene(scene);
+    if (hierarchyDirty_) {
+        rebuildHierarchy(scene);
+        hierarchyDirty_ = false;
+        effectsDirty_ = false;
+    }
+    if (!entries_.empty()) {
+        std::erase_if(entries_, [](const Entry &entry) { return entry.view.expired(); });
+        for (auto &entry : entries_) {
+            entry.collected = false;
+        }
+    }
+    cards_.clear();
+    if (!hasAnyGlass_) {
+        return cards_;
+    }
+    if (effectsDirty_) {
+        for (auto &node : nodes_) {
+            if (node.glass) {
+                if (const auto view = node.view.lock()) {
+                    refreshNodeEffect(node, *node.glass);
+                }
+            }
+        }
+        effectsDirty_ = false;
+    }
+    drawn_.clear();
+    surface_ = scene.layer()->bounds();
+    includesInvisible_ = include == Include::Invisible;
+    for (const uint32_t rootIndex : windowRoots_) {
+        visit(rootIndex, {});
+    }
+    if (cards_.size() > wayland::glasswire::maxCards) {
+        cards_.resize(wayland::glasswire::maxCards);
+    }
+    return cards_;
+}
+
+std::vector<wayland::GlassCard> GlassCollector::collect(const WindowScene &scene, Include include) {
+    const auto span = collectView(scene, include);
+    return {span.begin(), span.end()};
+}
+
+void GlassCollector::visit(uint32_t nodeIndex, Context context) {
+    const auto &node = nodes_[nodeIndex];
+    const auto view = node.view.lock();
+    if (!view) {
+        return;
+    }
+    const auto layer = view->layer();
+    const auto outer = view->outermostLayer();
+    if (!outer->compositesInParent()) {
+        return;
+    }
+    context.opacity *= outer->opacity();
+    if (layer != outer) {
+        context.opacity *= layer->opacity();
+    }
+    if (context.opacity <= wayland::glasswire::minimumOpacity && !includesInvisible_) {
+        return;
+    }
+    const bool layerDraws = draws(*layer, node.layerIsSubclass) || node.hasAnyEffect;
+    if (!node.glass && !layerDraws && node.firstChild == kNone) {
+        return;
+    }
+
+    // Compute accumulated 2D affine transforms from this view's outer and client layers to scene coordinates.
+    std::optional<Affine2D> myOuterToScene;
+    std::optional<Affine2D> myLayerToScene;
+    if (node.isWindow) {
+        // Matches window->convertPointToSuperview (presented = false).
+        myOuterToScene = Affine2D::fromLayer(*outer, outermostGeometryTransform(*view, false));
+    } else if (context.layerToScene) {
+        const auto &parentSpace = node.isPrivateChild ? *context.outerToScene : *context.layerToScene;
+        if (const auto outerLocal = Affine2D::fromLayer(*outer, outer->geometryTransform())) {
+            myOuterToScene = Affine2D::compose(parentSpace, *outerLocal);
+        }
+    }
+    if (myOuterToScene) {
+        if (outer != layer) {
+            if (const auto clientLocal = Affine2D::fromLayer(*layer, layer->geometryTransform())) {
+                myLayerToScene = Affine2D::compose(*myOuterToScene, *clientLocal);
+            }
+        } else {
+            myLayerToScene = myOuterToScene;
         }
     }
 
-    struct Placement {
-        ipr::Rect rect;
-        // Scene points per point of the view, when it is only moved and scaled.
-        std::optional<double> scale;
-    };
-
-    std::optional<Placement> place(const View &view) const {
-        const auto bounds = view.bounds();
-        const auto convert = [&](double x, double y) -> std::optional<ipr::Point> {
-            const auto point = view.convertDrawnPointToView({x, y}, window);
-            return point ? window->convertPointToSuperview(*point) : std::nullopt;
-        };
+    // Compute placement lazily at most once per view, only when actually needed.
+    bool placementComputed = false;
+    std::optional<Placement> placement;
+    const auto getPlacement = [&]() -> const std::optional<Placement> & {
+        if (placementComputed) {
+            return placement;
+        }
+        placementComputed = true;
+        if (!myLayerToScene) {
+            return placement;
+        }
+        const auto bounds = layer->bounds();
         const double right = bounds.origin.x + bounds.size.width;
         const double bottom = bounds.origin.y + bounds.size.height;
-        const auto a = convert(bounds.origin.x, bounds.origin.y);
-        const auto b = convert(right, bounds.origin.y);
-        const auto c = convert(bounds.origin.x, bottom);
-        const auto d = convert(right, bottom);
+        const auto a = myLayerToScene->apply(bounds.origin.x, bounds.origin.y);
+        const auto b = myLayerToScene->apply(right, bounds.origin.y);
+        const auto c = myLayerToScene->apply(bounds.origin.x, bottom);
+        const auto d = myLayerToScene->apply(right, bottom);
         if (!a || !b || !c || !d) {
-            return std::nullopt;
+            return placement;
         }
         const auto [left, farRight] = std::minmax({a->x, b->x, c->x, d->x});
         const auto [top, farBottom] = std::minmax({a->y, b->y, c->y, d->y});
-        Placement placement{{left, top, farRight - left, farBottom - top}, std::nullopt};
+        Placement result{{left, top, farRight - left, farBottom - top}, std::nullopt};
         if (bounds.size.width > 0 && bounds.size.height > 0 && std::abs(a->y - b->y) < kTolerance &&
             std::abs(a->x - c->x) < kTolerance && b->x > a->x && c->y > a->y) {
             const double horizontal = (b->x - a->x) / bounds.size.width;
             const double vertical = (c->y - a->y) / bounds.size.height;
             // Flex stretches glass a little while it is dragged; the card follows its rectangle.
             if (std::abs(horizontal - vertical) < 0.25 * std::max(horizontal, vertical)) {
-                placement.scale = std::min(horizontal, vertical);
+                result.scale = std::min(horizontal, vertical);
             }
         }
+        placement = result;
         return placement;
-    }
-};
+    };
 
-std::vector<wayland::GlassCard> GlassCollector::collect(const WindowScene &scene, Include include) {
-    std::erase_if(entries_, [](const Entry &entry) { return entry.view.expired(); });
-    for (auto &entry : entries_) {
-        entry.collected = false;
-    }
-    Walk walk;
-    walk.surface = scene.layer()->bounds();
-    walk.includesInvisible = include == Include::Invisible;
-    for (const auto &window : scene.windows()) {
-        walk.window = window;
-        visit(walk, window, {});
-    }
-    if (walk.cards.size() > wayland::glasswire::maxCards) {
-        walk.cards.resize(wayland::glasswire::maxCards);
-    }
-    return std::move(walk.cards);
-}
-
-void GlassCollector::visit(Walk &walk, const std::shared_ptr<View> &view, Context context) {
-    const auto layer = view->layer();
-    context.opacity *= view->alpha();
-    if (layer != view->outermostLayer()) {
-        context.opacity *= layer->opacity();
-    }
-    if (view->isHidden() ||
-        (context.opacity <= wayland::glasswire::minimumOpacity && !walk.includesInvisible)) {
-        return;
-    }
-    const auto glass = std::dynamic_pointer_cast<VisualEffectView>(view);
-    if (glass) {
-        if (auto next = card(walk, glass, context)) {
-            auto &entry = entryFor(glass);
+    if (node.glass) {
+        const auto glassView = std::static_pointer_cast<VisualEffectView>(view);
+        if (auto next = card(node, glassView, getPlacement(), context)) {
+            auto &entry = entryFor(glassView);
             entry.collected = true;
             next->id = entry.id;
             if (entry.profile) {
                 next->profile = *entry.profile;
             }
-            walk.cards.push_back(*next);
+            cards_.push_back(*next);
         }
     }
-    const auto placement = walk.place(*view);
-    const auto addDrawn = [&] {
-        if (placement) {
-            walk.addDrawn(placement->rect, context.clip);
+
+    const auto markDrawn = [&] {
+        if (const auto &p = getPlacement()) {
+            addDrawn(p->rect, context.clip);
         }
     };
-    if (draws(*layer) || (glass && glass->effect())) {
-        addDrawn();
+    if (layerDraws) {
+        markDrawn();
     }
+
+    if (node.firstChild == kNone) {
+        return;
+    }
+
     auto below = context;
-    below.masked |= view->mask() != nullptr;
-    if (view->clipsToBounds() && view != walk.window && placement) {
-        below.clip = below.clip ? intersection(*below.clip, placement->rect) : placement->rect;
+    if (!below.masked && outer->mask()) {
+        below.masked = view->mask() != nullptr;
     }
+    below.layerToScene = myLayerToScene;
+    below.outerToScene = myOuterToScene;
+    if (layer->clipToBounds() && !node.isWindow) {
+        if (const auto &p = getPlacement()) {
+            below.clip = below.clip ? intersection(*below.clip, p->rect) : p->rect;
+        }
+    }
+
     // In drawing order: what lies above a glass, like the droplet a slider lifts over the whole window, does
     // not lie under it.
-    const auto subviews = view->allSubviews();
-    for (const auto &sublayer : view->allSublayers()) {
-        const auto subview =
-            std::ranges::find(subviews, sublayer, [](const auto &child) { return child->outermostLayer(); });
-        if (subview != subviews.end()) {
-            visit(walk, *subview, below);
-        } else if (sublayer->compositesInParent() && sublayer->opacity() > 0) {
-            // A layer without a view: somewhere in this one.
-            addDrawn();
+    for (uint32_t childIndex = node.firstChild; childIndex != kNone; childIndex = nodes_[childIndex].nextSibling) {
+        const auto &child = nodes_[childIndex];
+        if (!child.view.expired()) {
+            visit(childIndex, below);
+        } else if (const auto sublayer = child.sublayer.lock()) {
+            if (sublayer->compositesInParent() && sublayer->opacity() > 0) {
+                // A layer without a view: somewhere in this one.
+                markDrawn();
+            }
         }
     }
 }
 
 std::optional<wayland::GlassCard> GlassCollector::card(
-    const Walk &walk, const std::shared_ptr<VisualEffectView> &view, const Context &context
+    const Node &node,
+    const std::shared_ptr<VisualEffectView> &view,
+    const std::optional<Placement> &placement,
+    const Context &context
 ) const {
-    const auto effect = std::dynamic_pointer_cast<GlassEffect>(view->effect());
-    if (!effect || effect->tintColor() || view->mask() || context.masked) {
+    if (!node.isUntintedGlass || context.masked || (view->outermostLayer()->mask() && view->mask())) {
         return std::nullopt;
     }
     // In a glass container the group belongs to the container and draws several views at once.
     const auto group = view->glassGroupViewForTesting();
-    const auto placement = walk.place(*view);
     if (!group || group->superview() != view || !placement || !placement->scale ||
         (context.clip && !contains(*context.clip, placement->rect)) ||
-        (!walk.includesInvisible && !intersects(walk.surface, placement->rect))) {
+        (!includesInvisible_ && !intersects(surface_, placement->rect))) {
         return std::nullopt;
     }
     // The compositor's glass lies below the whole surface, so nothing may be drawn under it.
-    if (std::ranges::any_of(walk.drawn, [&](const auto &rect) {
+    if (std::ranges::any_of(drawn_, [&](const auto &rect) {
             return intersects(rect, placement->rect);
         })) {
         return std::nullopt;
@@ -221,12 +475,11 @@ std::optional<wayland::GlassCard> GlassCollector::card(
         .height = rect.size.height,
         .cornerRadius = 0,
         .cornerPower = {},
-        .profile = effect->style() == GlassEffectStyle::Clear ? wayland::GlassProfile::Clear
-                                                              : wayland::GlassProfile::Regular,
+        .profile = node.defaultProfile,
         .ink = view->traitCollection().userInterfaceStyle == UserInterfaceStyle::Dark
                    ? wayland::GlassInk::Light
                    : wayland::GlassInk::Dark,
-        .opacity = walk.includesInvisible ? 1 : context.opacity,
+        .opacity = includesInvisible_ ? 1 : context.opacity,
     };
     setCorner(result, radius * *placement->scale, shape.cornerCurve);
     return result;
@@ -256,6 +509,20 @@ void GlassCollector::showAll() {
         }
         entry.hiddenGlass.reset();
     }
+}
+
+void GlassCollector::trim() {
+    showAll();
+    std::erase_if(entries_, [](const Entry &entry) { return entry.view.expired(); });
+    for (auto &entry : entries_) {
+        entry.collected = false;
+    }
+    drawn_.clear();
+    cards_.clear();
+    nodes_.clear();
+    windowRoots_.clear();
+    hierarchyDirty_ = true;
+    effectsDirty_ = true;
 }
 
 void GlassCollector::setProfile(

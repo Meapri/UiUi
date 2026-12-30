@@ -118,8 +118,9 @@ LinuxSurface::State::State(
           if (output->needsRedraw()) {
               requestFrame();
           }
-          if (!output->hasPendingWork()) {
-              pollTimer.stop();
+          // One-shot timer: already disarmed by the kernel; only re-arm if work is still pending.
+          if (output->hasPendingWork()) {
+              pollTimer.start(kGPUPollInterval);
           }
       }) {
     app.surfaces.push_back(this);
@@ -339,9 +340,17 @@ void LinuxSurface::State::pump() {
     if (!shown || !configured || glassAnswer) {
         return;
     }
+    const bool mayDraw = configureSerial.has_value() || (frameWanted && !frameCallback);
+    if (!mayDraw) {
+        if (stateDirty) {
+            applyRegions();
+            commitState();
+        }
+        return;
+    }
     const double now = monotonicSeconds();
     // A configure is answered at once, even while the surface is covered and gets no frame events.
-    if (configureSerial || (frameWanted && !frameCallback && now >= nextFrameTime)) {
+    if (configureSerial || now >= nextFrameTime) {
         drawFrame(now);
         if (!shown) {
             return;
@@ -512,8 +521,12 @@ void LinuxSurface::State::drawFrame(double now) {
     }
     // Moving without a drawing (a pending long press) keeps ticking on the timer.
     frameWanted |= more;
-    if (output->hasPendingWork() && !pollTimer.isActive()) {
-        pollTimer.start(kGPUPollInterval, kGPUPollInterval);
+    if (output->hasPendingWork()) {
+        if (!pollTimer.isActive()) {
+            pollTimer.start(kGPUPollInterval);
+        }
+    } else if (pollTimer.isActive()) {
+        pollTimer.stop();
     }
 }
 

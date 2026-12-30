@@ -53,16 +53,41 @@ void mark(UBreakIterator *iterator, std::u16string_view text, uint8_t flag, std:
 }
 
 bool isHangul(UChar32 character) {
+    if (character < 0x1100) {
+        return false;
+    }
+    if (character >= 0xAC00 && character <= 0xD7A3) {
+        return true;
+    }
     UErrorCode error = U_ZERO_ERROR;
-    return character >= 0x1100 && uscript_getScript(character, &error) == USCRIPT_HANGUL;
+    return uscript_getScript(character, &error) == USCRIPT_HANGUL;
+}
+
+// Characters that have Grapheme_Cluster_Break=Other (and are single UTF-16 code units, never
+// combining/extending/joining with one another under UAX #29).
+bool isSimpleGraphemeChar(char16_t character) {
+    return (character >= 0x20 && character < 0x7F) || (character >= 0xAC00 && character <= 0xD7A3) ||
+           character == 0x00B7 || character == 0x00D7 || character == 0x2014 || character == 0x2026 ||
+           character == 0x2726;
 }
 
 // Whether Korean words continue across this neighbor of a Hangul syllable: other letters and
 // digits (as in "Wi-Fi를"), the middle dot, and brackets that open after or close before it.
 bool continuesHangul(UChar32 character) {
+    if (character >= 0xAC00 && character <= 0xD7A3) {
+        return true;
+    }
+    if (character < 0x80) {
+        return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z') ||
+               (character >= 'a' && character <= 'z') || character == '(' || character == ')' ||
+               character == '[' || character == ']' || character == '{' || character == '}';
+    }
+    if (character == 0xB7) {
+        return true;
+    }
     const auto type = u_charType(character);
-    return isHangul(character) || character == 0xB7 || type == U_START_PUNCTUATION ||
-           type == U_END_PUNCTUATION || type == U_FINAL_PUNCTUATION ||
+    return isHangul(character) || type == U_START_PUNCTUATION || type == U_END_PUNCTUATION ||
+           type == U_FINAL_PUNCTUATION ||
            (u_isalnum(character) && !u_hasBinaryProperty(character, UCHAR_IDEOGRAPHIC) &&
             uscript_hasScript(character, USCRIPT_HIRAGANA) == 0 &&
             uscript_hasScript(character, USCRIPT_KATAKANA) == 0);
@@ -71,20 +96,37 @@ bool continuesHangul(UChar32 character) {
 
 std::vector<uint8_t> textFlags(std::u16string_view text) {
     std::vector<uint8_t> flags(text.size() + 1);
-    const bool simple = std::ranges::all_of(text, [](char16_t character) {
-        return character >= 0x20 && character < 0x7F;
-    });
-    if (simple) {
+    bool allAscii = true;
+    bool allSimpleGrapheme = true;
+    bool hasNonAscii = false;
+    bool hasAsciiLineBreak = false;
+    for (const char16_t character : text) {
+        if (character >= 0x20 && character < 0x7F) {
+            if (character == ' ' || character == '-' || character == '/' || character == '?' ||
+                character == '!' || character == '|' || character == '}') {
+                hasAsciiLineBreak = true;
+            }
+            continue;
+        }
+        allAscii = false;
+        if (character >= 0x1100) {
+            hasNonAscii = true;
+        }
+        if (!isSimpleGraphemeChar(character)) {
+            allSimpleGrapheme = false;
+        }
+    }
+    if (allSimpleGrapheme) {
         std::ranges::fill(flags, uint8_t(GraphemeBoundary));
     } else {
         thread_local const BreakIterator characters = openIterator(UBRK_CHARACTER);
         mark(characters.get(), text, GraphemeBoundary, flags);
     }
-    if (!simple || text.find_first_of(u" -/?!|}") != std::u16string_view::npos) {
+    if (!allAscii || hasAsciiLineBreak) {
         thread_local const BreakIterator lines = openIterator(UBRK_LINE);
         mark(lines.get(), text, LineBreakOpportunity, flags);
     }
-    if (simple) {
+    if (!hasNonAscii) {
         return flags;
     }
     for (size_t index = 1; index < text.size(); ++index) {
@@ -93,8 +135,13 @@ std::vector<uint8_t> textFlags(std::u16string_view text) {
         }
         UChar32 before = 0;
         UChar32 after = 0;
-        U16_GET(text.data(), 0, index - 1, text.size(), before);
-        U16_GET(text.data(), 0, index, text.size(), after);
+        if (allSimpleGrapheme) {
+            before = text[index - 1];
+            after = text[index];
+        } else {
+            U16_GET(text.data(), 0, index - 1, text.size(), before);
+            U16_GET(text.data(), 0, index, text.size(), after);
+        }
         if ((isHangul(before) && continuesHangul(after)) || (isHangul(after) && continuesHangul(before))) {
             flags[index] &= static_cast<uint8_t>(~LineBreakOpportunity);
         }
@@ -110,16 +157,19 @@ std::vector<uint8_t> bidirectionalLevels(std::u16string_view paragraph, int &bas
                (character >= 0xE000 && character < 0xFB1D) || (character > 0xFEFC && character < 0xFFFF);
     });
     if (!leftToRight) {
-        const std::unique_ptr<UBiDi, BidiDeleter> bidi(ubidi_open());
-        UErrorCode error = U_ZERO_ERROR;
-        const auto level = baseLevel < 0 ? UBiDiLevel(UBIDI_DEFAULT_LTR) : static_cast<UBiDiLevel>(baseLevel);
-        ubidi_setPara(
-            bidi.get(), paragraph.data(), static_cast<int32_t>(paragraph.size()), level, nullptr, &error
-        );
-        const UBiDiLevel *levels = ubidi_getLevels(bidi.get(), &error);
-        if (U_SUCCESS(error) && levels) {
-            baseLevel = ubidi_getParaLevel(bidi.get());
-            return {levels, levels + paragraph.size()};
+        thread_local const std::unique_ptr<UBiDi, BidiDeleter> bidi(ubidi_open());
+        if (bidi) {
+            UErrorCode error = U_ZERO_ERROR;
+            const auto level =
+                baseLevel < 0 ? UBiDiLevel(UBIDI_DEFAULT_LTR) : static_cast<UBiDiLevel>(baseLevel);
+            ubidi_setPara(
+                bidi.get(), paragraph.data(), static_cast<int32_t>(paragraph.size()), level, nullptr, &error
+            );
+            const UBiDiLevel *levels = ubidi_getLevels(bidi.get(), &error);
+            if (U_SUCCESS(error) && levels) {
+                baseLevel = ubidi_getParaLevel(bidi.get());
+                return {levels, levels + paragraph.size()};
+            }
         }
     }
     baseLevel = std::max(0, baseLevel);
@@ -130,13 +180,19 @@ bool isEmojiPresentation(std::u32string_view cluster) {
     if (cluster.empty()) {
         return false;
     }
+    const auto first = static_cast<UChar32>(cluster.front());
+    if (cluster.size() == 1) {
+        if (first < 0x203C || (first >= 0xAC00 && first <= 0xD7A3)) {
+            return false;
+        }
+        return u_hasBinaryProperty(first, UCHAR_EMOJI_PRESENTATION);
+    }
     if (cluster.find(U'\uFE0E') != std::u32string_view::npos) {
         return false;
     }
     if (cluster.find(U'\uFE0F') != std::u32string_view::npos) {
         return true;
     }
-    const auto first = static_cast<UChar32>(cluster.front());
     if (first < 0x203C) {
         return false;
     }
@@ -144,7 +200,7 @@ bool isEmojiPresentation(std::u32string_view cluster) {
         return true;
     }
     // Skin tones and joined sequences make any emoji base an emoji.
-    return cluster.size() > 1 && u_hasBinaryProperty(first, UCHAR_EMOJI) &&
+    return u_hasBinaryProperty(first, UCHAR_EMOJI) &&
            std::ranges::any_of(cluster.substr(1), [](char32_t character) {
                return character == 0x200D ||
                       u_hasBinaryProperty(static_cast<UChar32>(character), UCHAR_EMOJI_MODIFIER);

@@ -81,6 +81,19 @@ class Face {
     // glyph cannot be drawn; a glyph without ink has an empty bitmap.
     std::shared_ptr<const GlyphBitmap> glyph(uint32_t index, double pixelSize, int phase) const;
 
+    // Calls `callback(bitmap, itemIndex)` for each glyph in a contiguous run under one lock,
+    // avoiding per-glyph mutex and shared_ptr refcount overhead during line rasterization.
+    struct GlyphDrawItem {
+        uint32_t index = 0;
+        int phase = 0;
+        double column = 0;
+        double y = 0;
+    };
+    using GlyphDrawCallback = void (*)(const GlyphBitmap &bitmap, const GlyphDrawItem &item, void *context);
+    void drawCachedGlyphs(
+        std::span<const GlyphDrawItem> items, double pixelSize, GlyphDrawCallback callback, void *context
+    ) const;
+
     // Glyphs taller than this are drawn directly into the canvas instead of being cached.
     static constexpr double maximumCachedPixelSize = 256;
 
@@ -122,6 +135,15 @@ class FaceSet {
     // The first face that has every character of a composed character, preferring color or
     // monochrome glyphs as asked. The primary face when none has them.
     virtual std::shared_ptr<const Face> faceFor(std::span<const char32_t> cluster, bool prefersColor) const = 0;
+
+    // Fast path for a single non-emoji code point that may already be covered by `primary()`.
+    std::shared_ptr<const Face> faceForSingle(char32_t character) const {
+        const auto &head = primary();
+        if (head->covers(character)) {
+            return head;
+        }
+        return faceFor(std::span<const char32_t>(&character, 1), false);
+    }
 };
 
 // Null when no font is installed.

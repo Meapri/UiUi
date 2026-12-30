@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct lumen_glass_manager_v1;
@@ -34,10 +36,12 @@ class LumenGlassClient {
     // The surface's cards in paint order, called from the frame that lays them out and before it draws.
     // An empty palette revision selects the system palette.
     void setCards(std::vector<GlassCard> cards, std::string paletteRevision = {});
+    void setCards(std::span<const GlassCard> cards, std::string_view paletteRevision = {});
 
     // The cards an unmapped surface is about to show, called before setCards: the first frame of a fade has
     // none that is visible, and the answer should be there before the fade begins.
     void expectCards(std::vector<GlassCard> cards);
+    void expectCards(std::span<const GlassCard> cards);
 
     // Whether the compositor draws this card's glass in the frame being prepared: draw no blur, material or
     // refraction for it. Valid from setCards until the frame is presented.
@@ -68,6 +72,15 @@ class LumenGlassClient {
         bool operator==(const Batch &) const = default;
     };
 
+    // Non-owning description of a pending request, avoiding per-frame copies of cards_ and palette_.
+    struct DueBatch {
+        uint32_t phase = 0;
+        int32_t width = 0;
+        int32_t height = 0;
+        const std::vector<GlassCard> *cards = nullptr;
+        const std::string *palette = nullptr;
+    };
+
     void attach(lumen_glass_manager_v1 *manager, wl_surface *surface);
     void detach();
     // Asks the compositor if it has to be asked, which takes no commit. True when it was: the answer precedes
@@ -82,8 +95,9 @@ class LumenGlassClient {
     // The surface is about to be unmapped: writes a clear for the commit that detaches its buffer.
     void sendClearForHide();
 
-    std::optional<Batch> due(int32_t width, int32_t height) const;
-    void send(const Batch &batch);
+    void finishSetCards();
+    std::optional<DueBatch> due(int32_t width, int32_t height) const;
+    void send(const DueBatch &batch);
     void fail(std::string error);
     std::string key() const;
 
@@ -100,6 +114,7 @@ class LumenGlassClient {
     std::string palette_;
     // The last batch written and its serial.
     Batch last_;
+    std::vector<uint8_t> wireBuffer_;
     uint64_t serial_ = 0;
     uint64_t clearSerial_ = 0;
     // The compositor may still hold a list that has to be cleared.

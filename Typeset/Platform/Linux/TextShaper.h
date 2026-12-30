@@ -72,4 +72,7 @@ ShapedRun cut(
     size_t end,
     const TextAttributes &attributes
 );
+
+// Whether cutting `run` at `offset` preserves the shaped glyphs without reshaping.
+bool isSafeToBreak(const ShapedRun &run, size_t offset);
 } // namespace typeset::detail::freetype
