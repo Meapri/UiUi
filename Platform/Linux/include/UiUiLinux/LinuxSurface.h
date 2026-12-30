@@ -45,6 +45,10 @@ class SurfaceDelegate {
     // The compositor closed the layer surface, or the output of a lock surface went away. `show` may be called again later.
     virtual void surfaceDidClose(LinuxSurface &) {}
 
+    // The compositor saw another backdrop behind the surface's glass, or no longer tells which
+    // (LumenGlassClient::backdropTone). Hiding forgets the tone too, but only calls surfaceDidHide.
+    virtual void surfaceBackdropToneDidChange(LinuxSurface &) {}
+
     // Unmapped, and the output detached.
     virtual void surfaceDidHide(LinuxSurface &) {}
 
@@ -170,6 +174,9 @@ class LinuxSurface {
     LumenGlassClient &glass() const;
     // Whether the compositor may draw glass for this surface (a top or overlay layer).
     bool canUseCompositorGlass() const;
+    // See LumenGlassClient. The handler may be set at any time and stays through hide and show.
+    void setBackdropToneHandler(LumenGlassClient::BackdropToneHandler handler);
+    std::optional<LumenGlassClient::BackdropTone> backdropTone() const;
 
     // The part of the surface that takes pointer and touch input: nullopt is all of it, an empty list none.
     // Fractional edges grow outward to whole points. Takes effect without redrawing.

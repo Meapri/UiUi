@@ -16,20 +16,33 @@ add_test(NAME UiUiLinuxCoreTests COMMAND uiui-linux-core-tests)
 
 # The glass of a panel in every frame, against a compositor in the test itself.
 pkg_check_modules(UIUI_WAYLAND_SERVER REQUIRED IMPORTED_TARGET wayland-server)
-add_executable(uiui-linux-glass-handover-tests unit/GlassHandoverTests.cpp)
 foreach(xml lumen-glass-v1 wlr-layer-shell-unstable-v1)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/../protocols/${xml}.xml")
     set(header "${UIUI_PROTOCOL_DIR}/${xml}-server-protocol.h")
     add_custom_command(OUTPUT "${header}"
         COMMAND "${UIUI_WAYLAND_SCANNER}" server-header "${source}" "${header}"
         DEPENDS "${source}" VERBATIM)
-    target_sources(uiui-linux-glass-handover-tests PRIVATE "${header}")
+    list(APPEND UIUI_GLASS_SERVER_HEADERS "${header}")
 endforeach()
-target_include_directories(uiui-linux-glass-handover-tests PRIVATE support)
-target_include_directories(uiui-linux-glass-handover-tests SYSTEM PRIVATE "${UIUI_PROTOCOL_DIR}")
-target_compile_options(uiui-linux-glass-handover-tests PRIVATE -Wall -Wextra)
-target_link_libraries(uiui-linux-glass-handover-tests PRIVATE UiUiWayland PkgConfig::UIUI_WAYLAND_SERVER)
+# One target generates them for all who include support/GlassCompositor.h.
+add_custom_target(uiui-linux-glass-server-headers DEPENDS ${UIUI_GLASS_SERVER_HEADERS})
+function(uiui_linux_glass_compositor target)
+    add_dependencies(${target} uiui-linux-glass-server-headers)
+    target_include_directories(${target} PRIVATE support)
+    target_include_directories(${target} SYSTEM PRIVATE "${UIUI_PROTOCOL_DIR}")
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    target_link_libraries(${target} PRIVATE PkgConfig::UIUI_WAYLAND_SERVER)
+endfunction()
+add_executable(uiui-linux-glass-handover-tests unit/GlassHandoverTests.cpp)
+uiui_linux_glass_compositor(uiui-linux-glass-handover-tests)
+target_link_libraries(uiui-linux-glass-handover-tests PRIVATE UiUiWayland)
 add_test(NAME UiUiLinuxGlassHandoverTests COMMAND uiui-linux-glass-handover-tests)
+
+# What the compositor sees behind the glass, on its way to the surface's owner.
+add_executable(uiui-linux-backdrop-tone-tests unit/BackdropToneTests.cpp)
+uiui_linux_glass_compositor(uiui-linux-backdrop-tone-tests)
+target_link_libraries(uiui-linux-backdrop-tone-tests PRIVATE UiUiWayland)
+add_test(NAME UiUiLinuxBackdropToneTests COMMAND uiui-linux-backdrop-tone-tests)
 
 # What a session lock sends, and when, against another compositor in the test itself.
 add_executable(uiui-linux-session-lock-tests unit/SessionLockTests.cpp)
@@ -66,6 +79,13 @@ if(TARGET UiUiLinuxHost)
     target_compile_options(uiui-linux-glass-collector-tests PRIVATE -Wall -Wextra)
     target_link_libraries(uiui-linux-glass-collector-tests PRIVATE UiUiLinuxHost)
     add_test(NAME UiUiLinuxGlassCollectorTests COMMAND uiui-linux-glass-collector-tests)
+
+    # And from there to the appearance of a scene.
+    add_executable(uiui-linux-adaptive-appearance-tests unit/AdaptiveAppearanceTests.cpp)
+    uiui_linux_glass_compositor(uiui-linux-adaptive-appearance-tests)
+    uiui_linux_use_internals(uiui-linux-adaptive-appearance-tests)
+    target_link_libraries(uiui-linux-adaptive-appearance-tests PRIVATE UiUiLinuxHost)
+    add_test(NAME UiUiLinuxAdaptiveAppearanceTests COMMAND uiui-linux-adaptive-appearance-tests)
 
     add_executable(uiui-host e2e/host.cpp)
     target_include_directories(uiui-host PRIVATE support)

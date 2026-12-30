@@ -11,6 +11,7 @@
 
 struct lumen_glass_manager_v1;
 struct lumen_glass_surface_v1;
+struct wl_callback;
 struct wl_surface;
 
 namespace uiui::wayland {
@@ -26,6 +27,12 @@ namespace uiui::wayland {
 class LumenGlassClient {
     public:
     enum class State { Unavailable, Idle, Preparing, Active, Fallback };
+
+    // What lies behind the glass: Light asks for light glass and dark ink, Dark for the opposite.
+    // The values are lumen_glass_surface_v1.tone's.
+    enum class BackdropTone : uint32_t { Light = 0, Dark = 1 };
+    // `luma` is the perceptual luminance, from 0 (black) to 1 (white).
+    using BackdropToneHandler = std::function<void(BackdropTone tone, float luma)>;
 
     // `requestFrame` asks for a frame because the owner of the glass changed.
     explicit LumenGlassClient(std::function<void()> requestFrame);
@@ -57,6 +64,21 @@ class LumenGlassClient {
     // The last refusal or revocation, empty after a successful prepare.
     const std::string &lastError() const {
         return error_;
+    }
+
+    // Called with the first tone since the surface was shown, which may precede its first frame, and whenever it
+    // changes, not when only the luminance does. A plugin of protocol version 1 never tells.
+    void setBackdropToneHandler(BackdropToneHandler handler);
+
+    // Unknown until the compositor has looked, and again after a revocation or refusal, without the plugin
+    // and while the surface is hidden.
+    std::optional<BackdropTone> backdropTone() const {
+        return backdropTone_;
+    }
+
+    // The latest luminance, meaningful while the tone is known.
+    float backdropLuma() const {
+        return backdropLuma_;
     }
 
     private:
@@ -99,14 +121,25 @@ class LumenGlassClient {
     std::optional<DueBatch> due(int32_t width, int32_t height) const;
     void send(const DueBatch &batch);
     void fail(std::string error);
+    void forgetBackdropTone();
+    // Tells the tones from before a prepare from those that belong to its answer.
+    void markPrepare();
+    void dropPrepareMark();
     std::string key() const;
 
     static void onPrepared(void *, lumen_glass_surface_v1 *, uint32_t, uint32_t);
     static void onActive(void *, lumen_glass_surface_v1 *, uint32_t, uint32_t);
     static void onRejected(void *, lumen_glass_surface_v1 *, uint32_t, uint32_t, uint32_t);
     static void onRevoked(void *, lumen_glass_surface_v1 *, uint32_t);
+    static void onBackdropTone(void *, lumen_glass_surface_v1 *, uint32_t, uint32_t);
+    static void onPrepareMark(void *, wl_callback *, uint32_t);
 
     std::function<void()> requestFrame_;
+    BackdropToneHandler backdropToneHandler_;
+    // For the surface: the tone changed or was forgotten, except by sendClearForHide.
+    std::function<void()> backdropToneDidChange_;
+    std::optional<BackdropTone> backdropTone_;
+    float backdropLuma_ = 0;
     lumen_glass_surface_v1 *glass_ = nullptr;
     State state_ = State::Idle;
     std::vector<GlassCard> cards_;
@@ -120,6 +153,8 @@ class LumenGlassClient {
     // The compositor may still hold a list that has to be cleared.
     bool serverHolds_ = false;
     bool prepareSent_ = false;
+    // Comes back when everything sent before the last prepare has arrived.
+    wl_callback *prepareMark_ = nullptr;
     // The compositor said yes since the surface was shown, and has not taken it back.
     bool accepted_ = false;
     bool confirmed_ = false;

@@ -73,7 +73,14 @@ struct LinuxHost::State {
     ipr::LayerRenderer *renderer = nullptr;
     std::unique_ptr<wayland::LinuxSurface> surface;
 
+    // The desktop's setting, and what the scene has.
+    UserInterfaceStyle systemAppearance = UserInterfaceStyle::Light;
     UserInterfaceStyle appearance = UserInterfaceStyle::Light;
+    bool adaptiveAppearance = false;
+    // Of the surface while it is shown.
+    std::optional<wayland::LumenGlassClient::BackdropTone> backdropTone;
+    std::function<void(UserInterfaceStyle)> appearanceHandler;
+    bool isClosing = false;
     ipr::Size size;
     double scale = 1;
     double lastTarget = 0;
@@ -146,9 +153,32 @@ struct LinuxHost::State {
                 ? TraitEnvironmentLayoutDirection::RightToLeft
                 : TraitEnvironmentLayoutDirection::LeftToRight;
         guarded("Trait update", [&] {
-            Application::setBaseFallbackTraitCollection(traits);
+            // All hosts of the process share the fallback; what is behind this one says nothing about them.
+            auto fallback = traits;
+            fallback.userInterfaceStyle = systemAppearance;
+            Application::setBaseFallbackTraitCollection(fallback);
             scene->setTraitCollection(traits);
         });
+    }
+
+    // After the desktop's setting, the backdrop or the choice between them changed. False when the scene
+    // stays as it is.
+    bool updateAppearance() {
+        auto next = systemAppearance;
+        if (adaptiveAppearance && backdropTone) {
+            next = *backdropTone == wayland::LumenGlassClient::BackdropTone::Dark ? UserInterfaceStyle::Dark
+                                                                                  : UserInterfaceStyle::Light;
+        }
+        if (isClosing || next == appearance) {
+            return false;
+        }
+        appearance = next;
+        applyTraits();
+        if (appearanceHandler) {
+            guarded("Appearance handler", [&] { appearanceHandler(next); });
+        }
+        wake();
+        return true;
     }
 
     void applyGeometry(ipr::Size nextSize, double nextScale) {
@@ -354,6 +384,7 @@ LinuxHost::~LinuxHost() {
     if (!state_->surface) {
         return; // Its creation threw.
     }
+    state_->isClosing = true;
     state_->setHasKeyboard(false);
     state_->surface->setTextInputClient(nullptr);
     // Views learn no more of the pointer: their owner may be half gone.
@@ -495,11 +526,30 @@ const std::shared_ptr<Window> &LinuxHost::contentWindow() const {
 }
 
 void LinuxHost::setAppearance(UserInterfaceStyle style) {
-    if (state_->appearance != style) {
-        state_->appearance = style;
-        state_->applyTraits();
-        state_->wake();
+    if (state_->systemAppearance == style) {
+        return;
     }
+    state_->systemAppearance = style;
+    if (!state_->updateAppearance()) {
+        state_->applyTraits(); // The backdrop decides here, but not for views outside of a scene.
+    }
+}
+
+void LinuxHost::setAdaptiveAppearance(bool enabled) {
+    state_->adaptiveAppearance = enabled;
+    state_->updateAppearance();
+}
+
+bool LinuxHost::adaptiveAppearance() const {
+    return state_->adaptiveAppearance;
+}
+
+UserInterfaceStyle LinuxHost::effectiveAppearance() const {
+    return state_->appearance;
+}
+
+void LinuxHost::setEffectiveAppearanceChangedHandler(std::function<void(UserInterfaceStyle)> handler) {
+    state_->appearanceHandler = std::move(handler);
 }
 
 void LinuxHost::setUsesCompositorGlass(bool uses) {
@@ -586,6 +636,11 @@ void LinuxHost::surfaceDidClose(wayland::LinuxSurface &) {
     }
 }
 
+void LinuxHost::surfaceBackdropToneDidChange(wayland::LinuxSurface &surface) {
+    state_->backdropTone = surface.backdropTone();
+    state_->updateAppearance();
+}
+
 void LinuxHost::surfaceDidHide(wayland::LinuxSurface &) {
     state_->cancelInput();
     state_->endHover();
@@ -593,6 +648,9 @@ void LinuxHost::surfaceDidHide(wayland::LinuxSurface &) {
     // Whoever draws it the next time is decided before the next first frame.
     // Trim expired entries and transient collector caches while preserving live card IDs/profiles.
     state_->glass.trim();
+    // What is behind it the next time is not known yet.
+    state_->backdropTone.reset();
+    state_->updateAppearance();
 }
 
 void LinuxHost::surfacePointer(wayland::LinuxSurface &, const wayland::PointerInput &event) {

@@ -77,6 +77,16 @@ class LinuxHost final : private wayland::SurfaceDelegate {
     // Light or dark, from the desktop's setting. Light at first.
     void setAppearance(UserInterfaceStyle style);
 
+    // Follow what is behind the compositor's glass instead, while the compositor tells: dark over dark
+    // windows, light over bright ones. Until it does, when it cannot and whenever the host is hidden, the
+    // appearance is setAppearance's. Off at first.
+    void setAdaptiveAppearance(bool enabled);
+    bool adaptiveAppearance() const;
+    // The appearance the scene has now.
+    UserInterfaceStyle effectiveAppearance() const;
+    // Called after the scene took on another appearance, whatever the reason. It must not destroy the host.
+    void setEffectiveAppearanceChangedHandler(std::function<void(UserInterfaceStyle)> handler);
+
     // Off, all glass is UiUi's.
     void setUsesCompositorGlass(bool uses);
     // The material the compositor uses for a view, for example Sheet for a large panel. Otherwise the
@@ -105,6 +115,7 @@ class LinuxHost final : private wayland::SurfaceDelegate {
     void surfaceDidResize(wayland::LinuxSurface &) override;
     void surfaceCloseRequested(wayland::LinuxSurface &) override;
     void surfaceDidClose(wayland::LinuxSurface &) override;
+    void surfaceBackdropToneDidChange(wayland::LinuxSurface &) override;
     void surfaceDidHide(wayland::LinuxSurface &) override;
     void surfacePointer(wayland::LinuxSurface &, const wayland::PointerInput &) override;
     void surfaceScroll(wayland::LinuxSurface &, const wayland::ScrollInput &) override;

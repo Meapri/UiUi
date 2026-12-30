@@ -1,6 +1,7 @@
 #include "UiUiLinux/LumenGlassClient.h"
 #include "lumen-glass-v1-client-protocol.h"
 #include <wayland-client.h>
+#include <algorithm>
 #include <utility>
 
 namespace uiui::wayland {
@@ -49,7 +50,7 @@ LumenGlassClient::State LumenGlassClient::state() const {
 void LumenGlassClient::attach(lumen_glass_manager_v1 *manager, wl_surface *surface) {
     detach();
     static constexpr lumen_glass_surface_v1_listener listener{
-        &onPrepared, &onActive, &onRejected, &onRevoked
+        &onPrepared, &onActive, &onRejected, &onRevoked, &onBackdropTone
     };
     glass_ = lumen_glass_manager_v1_get_surface(manager, surface);
     lumen_glass_surface_v1_add_listener(glass_, &listener, this);
@@ -64,6 +65,7 @@ void LumenGlassClient::detach() {
         return;
     }
     const bool wasActive = state_ == State::Active;
+    dropPrepareMark();
     lumen_glass_surface_v1_destroy(glass_);
     glass_ = nullptr;
     state_ = State::Idle;
@@ -73,6 +75,37 @@ void LumenGlassClient::detach() {
     if (wasActive) {
         requestFrame_(); // Draws the client glass again.
     }
+    forgetBackdropTone();
+}
+
+void LumenGlassClient::setBackdropToneHandler(BackdropToneHandler handler) {
+    backdropToneHandler_ = std::move(handler);
+}
+
+void LumenGlassClient::forgetBackdropTone() {
+    backdropLuma_ = 0;
+    if (std::exchange(backdropTone_, std::nullopt) && backdropToneDidChange_) {
+        backdropToneDidChange_();
+    }
+}
+
+void LumenGlassClient::markPrepare() {
+    dropPrepareMark();
+    static constexpr wl_callback_listener listener{&onPrepareMark};
+    prepareMark_ = wl_display_sync(wl_proxy_get_display(reinterpret_cast<wl_proxy *>(glass_)));
+    if (prepareMark_) {
+        wl_callback_add_listener(prepareMark_, &listener, this);
+    }
+}
+
+void LumenGlassClient::dropPrepareMark() {
+    if (auto *mark = std::exchange(prepareMark_, nullptr)) {
+        wl_callback_destroy(mark);
+    }
+}
+
+void LumenGlassClient::onPrepareMark(void *data, wl_callback *, uint32_t) {
+    static_cast<LumenGlassClient *>(data)->dropPrepareMark();
 }
 
 // Identifies a list for "do not retry": which cards it has, not where they are.
@@ -215,10 +248,14 @@ void LumenGlassClient::sendClearForHide() {
     if (glass_ && serverHolds_) {
         send(DueBatch{.phase = kClear});
     }
+    dropPrepareMark();
     state_ = State::Idle;
     serverHolds_ = prepareSent_ = accepted_ = false;
     expected_.clear();
     refused_.reset();
+    // The surface tells its delegate once it is hidden.
+    backdropTone_.reset();
+    backdropLuma_ = 0;
 }
 
 void LumenGlassClient::send(const DueBatch &batch) {
@@ -239,6 +276,9 @@ void LumenGlassClient::send(const DueBatch &batch) {
         .data = wireBuffer_.empty() ? nullptr : wireBuffer_.data(),
     };
     ++serial_;
+    if (batch.phase == kPrepare && lumen_glass_surface_v1_get_version(glass_) >= 2) {
+        markPrepare();
+    }
     lumen_glass_surface_v1_replace(
         glass_,
         static_cast<uint32_t>(serial_ >> 32),
@@ -280,6 +320,7 @@ void LumenGlassClient::fail(std::string error) {
     if (wasActive || serverHolds_) {
         requestFrame_();
     }
+    forgetBackdropTone();
 }
 
 void LumenGlassClient::onPrepared(void *data, lumen_glass_surface_v1 *, uint32_t high, uint32_t low) {
@@ -325,6 +366,32 @@ void LumenGlassClient::onRevoked(void *data, lumen_glass_surface_v1 *, uint32_t 
     self->serverHolds_ = false;
     if (self->state_ == State::Preparing || self->state_ == State::Active) {
         self->fail("revoked: " + reasonText(reason));
+    }
+    self->forgetBackdropTone();
+}
+
+void LumenGlassClient::onBackdropTone(
+    void *data, lumen_glass_surface_v1 *, uint32_t toneRaw, uint32_t lumaFixed
+) {
+    auto *self = static_cast<LumenGlassClient *>(data);
+    // The compositor looks before it answers: then the first frame has the right ink.
+    const bool answersPrepare =
+        self->state_ == State::Preparing && self->prepareSent_ && !self->prepareMark_;
+    if (!self->accepted_ && !answersPrepare) {
+        return; // Still about the glass from before a hide, a refusal or a revocation.
+    }
+    const auto tone = toneRaw == LUMEN_GLASS_SURFACE_V1_TONE_DARK ? BackdropTone::Dark : BackdropTone::Light;
+    self->backdropLuma_ = std::clamp(static_cast<float>(lumaFixed) / 1000.0f, 0.0f, 1.0f);
+    if (self->backdropTone_ == tone) {
+        return;
+    }
+    self->backdropTone_ = tone;
+    if (self->backdropToneDidChange_) {
+        self->backdropToneDidChange_();
+    }
+    // The delegate may have hidden the surface.
+    if (self->backdropTone_ == tone && self->backdropToneHandler_) {
+        self->backdropToneHandler_(tone, self->backdropLuma_);
     }
 }
 

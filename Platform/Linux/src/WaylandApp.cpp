@@ -156,7 +156,7 @@ void WaylandApp::Impl::global(uint32_t name, const char *interface, uint32_t ver
             dropGlass();
         }
         glassName = name;
-        bind(glass, registry, name, lumen_glass_manager_v1_interface, 1);
+        bind(glass, registry, name, lumen_glass_manager_v1_interface, std::min(version, 2u));
         for (auto *surface : surfaces) {
             surface->attachGlass();
         }

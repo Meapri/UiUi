@@ -123,6 +123,7 @@ LinuxSurface::State::State(
               pollTimer.start(kGPUPollInterval);
           }
       }) {
+    glass.backdropToneDidChange_ = [this] { delegate.surfaceBackdropToneDidChange(*owner); };
     app.surfaces.push_back(this);
 }
 
@@ -632,6 +633,14 @@ LumenGlassClient &LinuxSurface::glass() const {
 
 bool LinuxSurface::canUseCompositorGlass() const {
     return state_->isLayer && state_->layer.layer >= Layer::Top;
+}
+
+void LinuxSurface::setBackdropToneHandler(LumenGlassClient::BackdropToneHandler handler) {
+    state_->glass.setBackdropToneHandler(std::move(handler));
+}
+
+std::optional<LumenGlassClient::BackdropTone> LinuxSurface::backdropTone() const {
+    return state_->glass.backdropTone();
 }
 
 void LinuxSurface::setInputRegion(std::optional<std::vector<Rect>> region) {
