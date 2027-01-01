@@ -65,6 +65,7 @@ void applyBackground(ipr::GlassBackgroundFilter &filter, const ResolvedGlass &gl
          glass.blurFillLightenOpacity,
          glass.blurFillNormalOpacity}
     );
+    filter.setBlurFillRamp(glass.blurFillRimRadius, glass.blurFillRampDepth);
     // Convert the SDR face luminance limit into the filter's inverted clamp threshold.
     filter.setFace(
         {{f(glass.faceWhite), f(glass.faceBlack), f(glass.faceSaturation)},

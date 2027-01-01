@@ -5,6 +5,7 @@
 
 #include "Source/Glass/GlassMaterialProvider/GlassMaterialProvider.h"
 #include "Source/Application/Internal/GlobalState.h"
+#include "UiUi/VisualEffects/GlassEffect.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -96,6 +97,29 @@ ResolvedGlass resolveRegular(ipr::Size size, bool dark, double tintAmount) {
     result.lightingHeight = 8.0 / 15.0;
     result.lightingSpread = dark ? 5.0 * pi / 12.0 : 106.0 * pi / 180.0;
     result.highlightSpread = highlightSpread(m);
+    return result;
+}
+
+// The glass of the lumen-glass compositor plugin, number by number (resolveGlass() in its core.cpp): Regular's geometry,
+// light and shadow with a blur of its own and a clearer face. It has no tint amount.
+ResolvedGlass resolveCompositor(ipr::Size size, bool dark) {
+    const double m = shorterSide(size);
+    const double t = std::clamp((m - 64) / 96, 0.0, 1.0);
+    ResolvedGlass result = resolveRegular(size, dark, standardTintAmount);
+    result.backdropScale = {GlassBackdropScale::Kind::Fixed, 0.5};
+    const double bevel = result.innerRefractionHeight / 20; // of a large sheet's
+    result.blurFillRadius = 5;
+    result.blurFillRimRadius = 1.4 * bevel;
+    result.blurFillRampDepth = std::min(44 * bevel, m / 2);
+    result.blurRadius = 3.9;
+    const auto atLeastRim = [&](double opacity) { return std::max(opacity, result.blurFillRimRadius / result.blurRadius); };
+    result.blurOpacity0 = atLeastRim(0.8 * t);
+    result.blurOpacity1 = result.blurOpacity2 = result.blurOpacity3 = atLeastRim(0.4 * t);
+    result.blurFillDarkenOpacity = dark ? 0.25 : 0;
+    result.blurFillLightenOpacity = dark ? 0 : 0.35;
+    result.faceBlack = dark ? 0.125 : 0.14;
+    result.faceFillOpacity = dark ? 0 : 0.02;
+    result.faceMaxLuminance = dark ? 0.6 : 0.94;
     return result;
 }
 
@@ -239,6 +263,8 @@ ResolvedGlass::interpolated(const ResolvedGlass &from, const ResolvedGlass &to, 
           &ResolvedGlass::blurFillDarkenOpacity,
           &ResolvedGlass::blurFillLightenOpacity,
           &ResolvedGlass::blurFillNormalOpacity,
+          &ResolvedGlass::blurFillRimRadius,
+          &ResolvedGlass::blurFillRampDepth,
           &ResolvedGlass::faceWhite,
           &ResolvedGlass::faceBlack,
           &ResolvedGlass::faceSaturation,
@@ -316,7 +342,10 @@ ResolvedGlass GlassMaterialProvider::resolve(const GlassConfiguration &configura
     switch (configuration.variant) {
         case GlassVariant::Regular:
             return withPixelLengthLighting(
-                resolveRegular(configuration.size, dark, tintAmount), configuration.displayScale
+                GlassEffect::regularMaterial() == RegularGlassMaterial::Compositor
+                    ? resolveCompositor(configuration.size, dark)
+                    : resolveRegular(configuration.size, dark, tintAmount),
+                configuration.displayScale
             );
         case GlassVariant::Clear:
             return withPixelLengthLighting(

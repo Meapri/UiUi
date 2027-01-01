@@ -61,6 +61,9 @@ struct ResolvedGlass {
     double blurFillDarkenOpacity = 0;
     double blurFillLightenOpacity = 0;
     double blurFillNormalOpacity = 0;
+    // The blur fill grows from this radius at the outline to its own at the depth, 0 for a plain fill.
+    double blurFillRimRadius = 0;
+    double blurFillRampDepth = 0;
     // Background face color transfer and fill.
     double faceWhite = 1;
     double faceBlack = 0;

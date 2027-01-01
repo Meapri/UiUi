@@ -14,10 +14,18 @@ namespace uiui {
 
 enum class GlassEffectStyle : int { Regular = 0, Clear = 1 };
 
+// What Regular glass is made of. Compositor is the glass that lumen-glass draws behind the panels of a desktop:
+// clearer, and crisp at the rim, from where the blur grows inwards without a seam.
+enum class RegularGlassMaterial : int { Standard = 0, Compositor = 1 };
+
 // Translucent glass material effect for VisualEffectView (and PageControl platters).
 class GlassEffect final : public VisualEffect {
     public:
     static std::shared_ptr<GlassEffect> effectWithStyle(GlassEffectStyle style);
+
+    // For the whole process, to be set before its first glass.
+    static void setRegularMaterial(RegularGlassMaterial material);
+    static RegularGlassMaterial regularMaterial();
 
     GlassEffectStyle style() const {
         return style_;

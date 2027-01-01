@@ -10,6 +10,7 @@
 #include "UiUi/Menus/Menu/Menu.h"
 #include "UiUi/Views/TabBar/TabBar.h"
 #include "UiUi/Views/VisualEffectView/VisualEffectView.h"
+#include "UiUi/VisualEffects/GlassEffect.h"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -574,10 +575,33 @@ void menus() {
 }
 } // namespace
 
+// The compositor's glass is asked for: until then Regular is the system's, and Clear always is.
+void compositorMaterial() {
+    require(GlassEffect::regularMaterial() == RegularGlassMaterial::Standard, "regular glass is the system's by default");
+    const auto light = UserInterfaceStyle::Light, dark = UserInterfaceStyle::Dark;
+    const auto clearBefore = resolve(GlassVariant::Clear, 160, dark, {}), before = resolve(GlassVariant::Regular, 160, dark, {});
+    require(before.blurFillRampDepth == 0 && before.blurFillRimRadius == 0, "its blur has no ramp");
+    GlassEffect::setRegularMaterial(RegularGlassMaterial::Compositor);
+    for (const auto style : {light, dark}) {
+        const auto sheet = resolve(GlassVariant::Regular, 160, style, {}), pill = resolve(GlassVariant::Regular, 44, style, {});
+        require(near(sheet.blurFillRadius, 5) && near(sheet.blurFillRimRadius, 1.4), "a sheet's blur grows inwards");
+        require(near(sheet.blurFillRampDepth, 44) && pill.blurFillRampDepth <= 22, "at most to the middle of the glass");
+        require(near(resolve(GlassVariant::Regular, 160, style, 1.0).faceMaxLuminance, sheet.faceMaxLuminance), "no tint amount");
+    }
+    const auto sheet = resolve(GlassVariant::Regular, 160, dark, {});
+    require(near(sheet.innerRefractionHeight, before.innerRefractionHeight), "the lens is the system's");
+    require(near(sheet.faceMaxLuminance, 0.6) && sheet.faceFillOpacity == 0, "dark glass is clear");
+    require(near(resolve(GlassVariant::Regular, 160, light, {}).faceFillOpacity, 0.02), "and so is light glass");
+    require(near(resolve(GlassVariant::Clear, 160, dark, {}).faceMaxLuminance, clearBefore.faceMaxLuminance), "Clear stays");
+    GlassEffect::setRegularMaterial(RegularGlassMaterial::Standard);
+    require(near(resolve(GlassVariant::Regular, 160, dark, {}).faceMaxLuminance, before.faceMaxLuminance), "and back");
+}
+
 int main() {
     try {
         regular();
         clear();
+        compositorMaterial();
         variants();
         interpolation();
         views();

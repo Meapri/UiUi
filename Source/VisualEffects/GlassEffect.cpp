@@ -7,6 +7,18 @@
 
 namespace uiui {
 
+namespace {
+RegularGlassMaterial regularGlassMaterial = RegularGlassMaterial::Standard;
+} // namespace
+
+void GlassEffect::setRegularMaterial(RegularGlassMaterial material) {
+    regularGlassMaterial = material;
+}
+
+RegularGlassMaterial GlassEffect::regularMaterial() {
+    return regularGlassMaterial;
+}
+
 std::shared_ptr<GlassEffect> GlassEffect::effectWithStyle(GlassEffectStyle style) {
     return std::shared_ptr<GlassEffect>(new GlassEffect(style));
 }
