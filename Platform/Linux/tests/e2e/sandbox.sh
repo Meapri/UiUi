@@ -3,14 +3,16 @@
 #
 # Nothing reaches the live session: /run, /tmp, /home and the pid, ipc and network namespaces are private,
 # and only the GPU's render node is exposed. LUMEN_GLASS, LUMEN_CONFIG and HANUL_IME name the plugin, its Lua
-# configuration and the input method to test against, UIUI_KITGALLERY the gallery.
+# configuration (lumenglass.lua here, never the user's) and the input method to test against, UIUI_KITGALLERY
+# the gallery.
 set -euo pipefail
 here=$(dirname "$(realpath "$0")"); build=$(realpath "$1/tests"); out=$(realpath -m "$2"); scene=$3
 engine=$HOME/Projects/liquid-glass-engine/compositor/build
-glass=${LUMEN_GLASS:-$engine/lumen-glass.so} config=${LUMEN_CONFIG:-$HOME/.config/hypr/config/lumenglass.lua}
+glass=${LUMEN_GLASS:-$engine/lumen-glass.so} config=${LUMEN_CONFIG:-$here/lumenglass.lua}
 ime=${HANUL_IME:-$HOME/.local/bin/hanul-ime}
-# KitGallery's scenes run the installed gallery.
-gallery=${UIUI_KITGALLERY:-$HOME/.local/bin/uiui-kitgallery}; [ -x "$gallery" ] || gallery=/dev/null
+# KitGallery's scenes run the gallery of this build, or the installed one if the build has none.
+gallery=${UIUI_KITGALLERY:-$(find "$(realpath "$1")"/{,../../}KitGallery/Linux -maxdepth 1 -name uiui-kitgallery 2>/dev/null | head -1 || true)}
+gallery=${gallery:-$HOME/.local/bin/uiui-kitgallery}; [ -x "$gallery" ] || gallery=/dev/null
 mkdir -p "$out"
 inner='
 mkdir -p "$XDG_RUNTIME_DIR" ~/.local/state ~/.config/hypr/config ~/.local/lib
@@ -22,6 +24,9 @@ for _ in $(seq 100); do sock=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name "waylan
 export WAYLAND_DISPLAY=$(basename "$sock") HYPRLAND_INSTANCE_SIGNATURE=$(ls "$XDG_RUNTIME_DIR/hypr" | head -1)
 for _ in $(seq 20); do hyprctl monitors | grep -q Monitor && break; hyprctl output create headless >/dev/null; sleep .3; done; sleep .7
 hyprctl dismissnotify >/dev/null
+# The seat keeps a pointer, as a desktop does. With none but the scenes own, each inject would give the seat one and
+# take it away again, and a client too busy to bind it in between is never sent the click.
+/tmp/bin/uiui-inject pointer sleep 600000 & sleep .1
 . /tmp/e2e/lib.sh; . "/tmp/e2e/$1"; finish
 '
 exec timeout "${LIMIT:-60}" bwrap --ro-bind / / --dev /dev --dev-bind /dev/dri/renderD128 /dev/dri/renderD128 --proc /proc \

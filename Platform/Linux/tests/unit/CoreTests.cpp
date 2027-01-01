@@ -131,6 +131,34 @@ void loop() {
     CHECK(source->read == 2);
 }
 
+// A descriptor closed before its watch goes: a new one with the same number keeps its own registration.
+void reusedDescriptors() {
+    EventLoop loop;
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    auto watch = loop.watch(ends[0], EPOLLIN, [](uint32_t) { CHECK(false); });
+    const int number = ends[0];
+    close(ends[0]);
+    close(ends[1]);
+    CHECK(pipe(ends) == 0);
+    CHECK(ends[0] == number);
+    int reads = 0;
+    // As `connection_ = connect(); watch_ = loop.watch(...)` does: the old watch goes last.
+    watch = loop.watch(ends[0], EPOLLIN, [&](uint32_t) {
+        char byte;
+        reads += int(read(ends[0], &byte, 1));
+    });
+    CHECK(write(ends[1], "x", 1) == 1);
+    loop.iterate(200ms);
+    CHECK(reads == 1);
+    watch.reset();
+    CHECK(write(ends[1], "x", 1) == 1);
+    loop.iterate(10ms);
+    CHECK(reads == 1);
+    close(ends[0]);
+    close(ends[1]);
+}
+
 void timers() {
     EventLoop loop;
     int once = 0;
@@ -155,6 +183,7 @@ void timers() {
 int main() {
     glassCards();
     loop();
+    reusedDescriptors();
     timers();
     return failures;
 }

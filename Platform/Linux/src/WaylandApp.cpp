@@ -1,6 +1,7 @@
 #include "WaylandAppImpl.h"
 #include "LinuxSurfaceState.h"
 #include "Seat.h"
+#include <poll.h>
 #include <sys/epoll.h>
 #include <algorithm>
 #include <cerrno>
@@ -289,8 +290,28 @@ void WaylandApp::Impl::pump() {
     }
 }
 
+bool WaylandApp::Impl::dispatchArrived() {
+    while (wl_display_prepare_read(display) != 0) {
+        if (wl_display_dispatch_pending(display) < 0) {
+            return false;
+        }
+    }
+    pollfd connection{.fd = fd(), .events = POLLIN, .revents = 0};
+    if (poll(&connection, 1, 0) <= 0) {
+        wl_display_cancel_read(display);
+        return true;
+    }
+    return wl_display_read_events(display) >= 0 && wl_display_dispatch_pending(display) >= 0;
+}
+
 bool WaylandApp::Impl::prepareToSleep() {
     if (!error.empty()) {
+        return true;
+    }
+    // Input before frames. Any handler or frame of the last pass may have taken long, and a frame advances the
+    // gestures to the present: it would make a long press of a click whose release is already here.
+    if (!dispatchArrived()) {
+        connectionLost();
         return true;
     }
     // Drawing first: a Vulkan driver reads the connection inside present, which would wait forever for a read

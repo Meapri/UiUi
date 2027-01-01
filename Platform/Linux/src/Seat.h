@@ -77,6 +77,8 @@ class Seat {
     double eventTime(uint32_t milliseconds);
     void sendPointer(PointerInput::Kind kind, uint32_t button, uint32_t time);
     void flushMotion(uint32_t time);
+    // A button goes down that was never released: whoever took the release, the old press is over.
+    void abandonPress();
     // Before wl_seat 5 every pointer event is a frame of its own.
     void frameWithoutEvent();
     void pointerFrame();

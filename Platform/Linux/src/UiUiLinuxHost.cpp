@@ -391,6 +391,8 @@ LinuxHost::~LinuxHost() {
     state_->isHovering = false;
     // Hides it first, which still calls the delegate.
     state_->surface.reset();
+    // The controller goes next, and whoever holds the scene keeps it for longer.
+    state_->scene->setDrawnPointerRequestHandler(nullptr);
 }
 
 std::unique_ptr<LinuxHost>
@@ -698,6 +700,11 @@ void LinuxHost::surfacePointer(wayland::LinuxSurface &, const wayland::PointerIn
             // The compositor keeps a drag on the surface, so a leave with a button down ends it early.
             if (wasDown) {
                 send(PointerPhase::Cancelled);
+            }
+            // The stop of two fingers goes to whatever the pointer is over by then, and without it the scroll
+            // would go on here for good. A wheel's has a timer of its own (kScrollPause).
+            if (state.scroll && state.scroll->source == ScrollSource::Trackpad) {
+                state.endScroll();
             }
             state.hover(event, true);
             break;

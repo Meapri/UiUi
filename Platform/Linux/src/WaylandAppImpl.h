@@ -68,6 +68,9 @@ struct WaylandApp::Impl final : EventLoop::Participant {
     double expectedScale(const std::string &outputName) const;
     void connectionLost();
     void pump();
+    // Reads and dispatches what the compositor has sent so far, without waiting. False when the connection is
+    // lost.
+    bool dispatchArrived();
 
     bool prepareToSleep() override;
     void didWake(uint32_t ready) override;

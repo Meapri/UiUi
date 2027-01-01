@@ -12,6 +12,8 @@ namespace uiui::wayland {
 namespace {
 // Wayland messages are limited to 4096 bytes; text-input-v3 allows 4000 of text.
 constexpr size_t kMaximumSurroundingBytes = 4000;
+// The oldest an event is taken to be. A busy client still learns how long a button was down.
+constexpr int32_t kMaximumEventAge = 10'000;
 
 LinuxSurface::State *stateOf(wl_surface *surface) {
     // Null when the surface was destroyed while the event was on its way.
@@ -114,6 +116,9 @@ struct Seat::Listeners {
         auto &seat = self(data);
         seat.flushMotion(time);
         const bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+        if (pressed && (seat.buttons_ & buttonBit(button))) {
+            seat.abandonPress();
+        }
         if (pressed) {
             seat.pressSerial_ = serial;
             seat.buttons_ |= buttonBit(button);
@@ -395,6 +400,7 @@ Seat::Seat(WaylandApp::Impl &app, wl_seat *seat)
 }
 
 Seat::~Seat() {
+    textFocus(nullptr); // What was being composed stays as text.
     if (textSync_) {
         wl_callback_destroy(textSync_);
     }
@@ -453,6 +459,7 @@ void Seat::releasePointer() {
     sendPointer(PointerInput::Kind::Leave, 0, 0);
     pointerFocus_ = nullptr;
     buttons_ = 0;
+    pendingPointer_ = {};
     if (version_ >= WL_POINTER_RELEASE_SINCE_VERSION) {
         wl_pointer_release(pointer_);
     } else {
@@ -512,8 +519,10 @@ double Seat::eventTime(uint32_t milliseconds) {
     }
     const auto nowMilliseconds = static_cast<uint64_t>(now * 1000);
     const auto age = static_cast<int32_t>(static_cast<uint32_t>(nowMilliseconds) - milliseconds);
-    return age >= 0 && age < 2000 ? static_cast<double>(nowMilliseconds - static_cast<uint32_t>(age)) / 1000
-                                  : now;
+    if (age < 0 || age >= kMaximumEventAge) {
+        return now;
+    }
+    return static_cast<double>(nowMilliseconds - static_cast<uint32_t>(age)) / 1000;
 }
 
 void Seat::sendPointer(PointerInput::Kind kind, uint32_t button, uint32_t time) {
@@ -529,6 +538,13 @@ void Seat::flushMotion(uint32_t time) {
         pointerLocation_ = *motion;
         sendPointer(PointerInput::Kind::Motion, 0, time);
     }
+}
+
+void Seat::abandonPress() {
+    buttons_ = 0;
+    // As a compositor does that takes the pointer for itself: the press is cancelled.
+    sendPointer(PointerInput::Kind::Leave, 0, 0);
+    sendPointer(PointerInput::Kind::Enter, 0, 0);
 }
 
 void Seat::frameWithoutEvent() {

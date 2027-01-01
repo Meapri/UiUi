@@ -196,7 +196,9 @@ void View::setMask(std::shared_ptr<View> mask) {
     try {
         if (previous) {
             const auto installed = outermostLayer()->mask();
-            if (installed && (installed == previous->layer_ || installed == previous->outermostLayer())) {
+            // The mask layer may have been taken off the layer directly; the mask view still leaves then.
+            if (retainedMaskView_ == previous ||
+                (installed && (installed == previous->layer_ || installed == previous->outermostLayer()))) {
                 previous->removeFromSuperview();
                 // Clear the vibrancy and rendering-mode overrides installed when the mask was attached.
                 auto overrides = previous->traitOverrides_;
@@ -491,7 +493,13 @@ void View::invalidateControllerViewEnvironments() {
 
 std::shared_ptr<const std::vector<std::shared_ptr<View>>> View::orderedSubviewSnapshot() const {
     if (!subviewSnapshot_) {
-        subviewSnapshot_ = std::make_shared<const std::vector<std::shared_ptr<View>>>(allSubviews());
+        auto children = allSubviews();
+        // The mask view is no subview, but its superview is this view: traits, layout, tint, window changes
+        // and animations reach it with the subviews. Only hit testing leaves it out.
+        if (retainedMaskView_) {
+            children.push_back(retainedMaskView_);
+        }
+        subviewSnapshot_ = std::make_shared<const std::vector<std::shared_ptr<View>>>(std::move(children));
     }
     return subviewSnapshot_;
 }
@@ -1045,7 +1053,10 @@ void View::verifyLayoutEnvironment(
     if (!pending && observedLayoutMargins_ != margins) {
         report("layout margins");
     }
-    const auto children = allSubviews();
+    auto children = allSubviews();
+    if (retainedMaskView_) {
+        children.push_back(retainedMaskView_);
+    }
     if (subviewSnapshot_ && *subviewSnapshot_ != children) {
         report("subview order");
     }
@@ -1372,8 +1383,7 @@ bool View::hasPendingAnimations() const {
             return true;
         }
     }
-    // The mask view is not a regular subview, so advance its pending animations alongside the view it masks.
-    return retainedMaskView_ && retainedMaskView_->hasPendingAnimations();
+    return false;
 }
 
 void View::updateAnimations(double timestamp) {
@@ -1404,9 +1414,6 @@ void View::updateAnimations(double timestamp) {
         if (child->superview().get() == this) {
             child->updateAnimations(timestamp);
         }
-    }
-    if (const auto maskView = retainedMaskView_) {
-        maskView->updateAnimations(timestamp);
     }
 }
 
@@ -1606,7 +1613,7 @@ std::shared_ptr<View> View::hitTest(ipr::Point point) {
     const auto children = orderedSubviewSnapshot();
 
     for (auto it = children->rbegin(); it != children->rend(); ++it) {
-        if ((*it)->superview() != lifetime) {
+        if ((*it)->superview() != lifetime || *it == retainedMaskView_) {
             continue;
         }
         const auto local = convertPointToView(point, *it);

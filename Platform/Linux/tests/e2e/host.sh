@@ -3,8 +3,9 @@ start back uiui-probe window
 # Resident GPU memory in KiB, each DRM client once.
 memory() { local v=pid_$1; cat /proc/${!v}/fdinfo/* 2>/dev/null | awk '/^drm-client-id/ {id = $2} /^drm-(resident|total)-(system|vram|local|gtt|stolen)/ && !seen[id, $1]++ && /resident/ {n += $2} END {print n + 0}'; }
 start probe uiui-host menu-hidden; sleep .3; unshown=$(memory probe)
-# The first frame compiles the shaders: the sandbox has no cache.
-say probe show 1.5
+# The first frame compiles the shaders: the sandbox has no cache, and a busy machine takes seconds.
+say probe show .5
+for _ in $(seq 50); do [[ $(stat probe presents) == [1-9]* ]] && break; done; sleep .3
 from[probe]=0
 saw probe "built scale=1\.50 dark=0 width=0" "controllers are built with the final traits"
 say probe stats

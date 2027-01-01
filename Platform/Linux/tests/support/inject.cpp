@@ -4,6 +4,7 @@
 //   wheel NOTCHES | finger DY COUNT                       positive scrolls down; finger ends with axis_stop
 //   type TEXT                                             us layout; <Hangul> <BS> <Enter> <Space> <Caps>
 //   hold KEYCODE MS                                       evdev code
+//   pointer                                               only plugs the mouse in
 //   sleep MS
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
@@ -175,6 +176,8 @@ int main(int argc, char **argv) {
             );
             zwlr_virtual_pointer_v1_frame(pointer);
             pause(20);
+        } else if (command == "pointer") {
+            needPointer();
         } else if (command == "press" || command == "release") {
             needPointer();
             press(word(index), command == "press");

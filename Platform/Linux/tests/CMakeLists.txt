@@ -87,6 +87,13 @@ if(TARGET UiUiLinuxHost)
     target_link_libraries(uiui-linux-adaptive-appearance-tests PRIVATE UiUiLinuxHost)
     add_test(NAME UiUiLinuxAdaptiveAppearanceTests COMMAND uiui-linux-adaptive-appearance-tests)
 
+    # A mouse from a compositor to the controls of a scene.
+    add_executable(uiui-linux-pointer-input-tests unit/PointerInputTests.cpp)
+    uiui_linux_glass_compositor(uiui-linux-pointer-input-tests)
+    uiui_linux_use_internals(uiui-linux-pointer-input-tests)
+    target_link_libraries(uiui-linux-pointer-input-tests PRIVATE UiUiLinuxHost)
+    add_test(NAME UiUiLinuxPointerInputTests COMMAND uiui-linux-pointer-input-tests)
+
     add_executable(uiui-host e2e/host.cpp)
     target_include_directories(uiui-host PRIVATE support)
     uiui_linux_use_internals(uiui-host)
@@ -109,4 +116,5 @@ option(UIUI_LINUX_COMPOSITOR_TESTS "Add the nested compositor tests to ctest" OF
 if(UIUI_LINUX_COMPOSITOR_TESTS)
     add_test(NAME UiUiLinuxCompositorTests COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/e2e/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/.." "${CMAKE_CURRENT_BINARY_DIR}/e2e-output")
+    set_tests_properties(UiUiLinuxCompositorTests PROPERTIES RUN_SERIAL TRUE)
 endif()

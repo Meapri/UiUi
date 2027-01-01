@@ -81,8 +81,14 @@ void EventLoop::remove(uint64_t id) {
     if (found->second->source) {
         --sourceCount_;
     }
-    // The owner may have closed the descriptor already, which removed it from the set.
-    epoll_ctl(epoll_, EPOLL_CTL_DEL, found->second->fd, nullptr);
+    // The owner may have closed the descriptor already, which removed it from the set. A newer watch then may
+    // have got the same number, and the registration is that one's.
+    const int fd = found->second->fd;
+    if (std::ranges::none_of(entries_, [&](const auto &item) {
+            return item.first != id && item.second->fd == fd;
+        })) {
+        epoll_ctl(epoll_, EPOLL_CTL_DEL, fd, nullptr);
+    }
     entries_.erase(found);
 }
 
@@ -287,7 +293,7 @@ Timer::Timer(EventLoop &loop, std::function<void()> handler) : handler_(std::mov
     if (fd_ < 0) {
         fail("timerfd_create");
     }
-    watch_ = loop.watch(fd_, EPOLLIN, [this, &loop](uint32_t) {
+    const auto fired = [this, &loop](uint32_t) {
         uint64_t expirations = 0;
         if (read(fd_, &expirations, sizeof(expirations)) != sizeof(expirations) || !active_) {
             return; // Stopped or restarted by a handler of the same pass.
@@ -296,7 +302,13 @@ Timer::Timer(EventLoop &loop, std::function<void()> handler) : handler_(std::mov
         active_ = repeats_;
         const auto handler = handler_; // The handler may destroy the timer.
         handler();
-    });
+    };
+    try {
+        watch_ = loop.watch(fd_, EPOLLIN, fired);
+    } catch (...) {
+        close(fd_);
+        throw;
+    }
 }
 
 Timer::~Timer() {

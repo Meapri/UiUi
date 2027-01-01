@@ -818,8 +818,8 @@ class View : public Responder {
     mutable uint64_t cachedLayoutMarginsGeneration_ = 0;
     mutable EdgeInsets cachedLayoutMargins_;
 
-    // The subviews in drawing order, as allSubviews() returns them; kept until the view or the
-    // layers of its MultiLayer structure change their children.
+    // The subviews in drawing order, as allSubviews() returns them, and after them the mask view; kept
+    // until the view or the layers of its MultiLayer structure change their children.
     mutable std::shared_ptr<const std::vector<std::shared_ptr<View>>> subviewSnapshot_;
 
     std::shared_ptr<const std::vector<std::shared_ptr<View>>> orderedSubviewSnapshot() const;

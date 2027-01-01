@@ -100,6 +100,23 @@ class Compositor {
         perform([&] { wl_global_remove(glassGlobal_); });
     }
 
+    // ---- A mouse ----
+
+    // The client has the pointer after two roundtrips: the seat, then its capability. `version` of wl_seat.
+    void addSeat(uint32_t version = 8) {
+        perform([&] { wl_global_create(display_, &wl_seat_interface, int(version), this, &bindSeat); });
+    }
+
+    // Runs `events` with the pointer and the surface. The client gets all they send at once.
+    void play(const std::function<void(wl_resource *pointer, wl_resource *surface)> &events) {
+        perform([&] {
+            CHECK(pointer_ && surface_);
+            if (pointer_ && surface_) {
+                events(pointer_, surface_);
+            }
+        });
+    }
+
     // The version the client bound, and the last word of the first card it activated.
     uint32_t boundVersion() {
         uint32_t version = 0;
@@ -202,7 +219,9 @@ class Compositor {
         static constexpr struct wl_compositor_interface compositor{
             .create_surface = [](wl_client *c,
                                  wl_resource *r,
-                                 uint32_t id) { make(c, &wl_surface_interface, r, id, &surface); },
+                                 uint32_t id) {
+                self(r).surface_ = make(c, &wl_surface_interface, r, id, &surface);
+            },
             .create_region = [](wl_client *c,
                                 wl_resource *r,
                                 uint32_t id) { make(c, &wl_region_interface, r, id, &region); },
@@ -244,6 +263,28 @@ class Compositor {
         };
         auto *resource = wl_resource_create(client, &zwlr_layer_shell_v1_interface, int(version), id);
         wl_resource_set_implementation(resource, &shell, data, nullptr);
+    }
+
+    static void bindSeat(wl_client *client, void *data, uint32_t version, uint32_t id) {
+        static constexpr struct wl_pointer_interface pointer{
+            .set_cursor = [](wl_client *, wl_resource *, uint32_t, wl_resource *, int32_t, int32_t) {},
+            .release =
+                [](wl_client *, wl_resource *r) {
+                    self(r).pointer_ = nullptr;
+                    wl_resource_destroy(r);
+                },
+        };
+        static constexpr struct wl_seat_interface seat{
+            .get_pointer = [](wl_client *c, wl_resource *r, uint32_t id) {
+                self(r).pointer_ = make(c, &wl_pointer_interface, r, id, &pointer);
+            },
+            .get_keyboard = [](wl_client *, wl_resource *, uint32_t) {},
+            .get_touch = [](wl_client *, wl_resource *, uint32_t) {},
+            .release = destroy,
+        };
+        auto *resource = wl_resource_create(client, &wl_seat_interface, int(version), id);
+        wl_resource_set_implementation(resource, &seat, data, nullptr);
+        wl_seat_send_capabilities(resource, WL_SEAT_CAPABILITY_POINTER);
     }
 
     static void bindGlass(wl_client *client, void *data, uint32_t version, uint32_t id) {
@@ -304,6 +345,8 @@ class Compositor {
     wl_global *glassGlobal_ = nullptr;
     // Of the only surface.
     wl_resource *glass_ = nullptr;
+    wl_resource *surface_ = nullptr;
+    wl_resource *pointer_ = nullptr;
     wl_resource *layer_ = nullptr;
     wl_resource *buffer_ = nullptr;
     wl_resource *frame_ = nullptr;
