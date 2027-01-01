@@ -584,14 +584,40 @@ void compositorMaterial() {
     GlassEffect::setRegularMaterial(RegularGlassMaterial::Compositor);
     for (const auto style : {light, dark}) {
         const auto sheet = resolve(GlassVariant::Regular, 160, style, {}), pill = resolve(GlassVariant::Regular, 44, style, {});
-        require(near(sheet.blurFillRadius, 5) && near(sheet.blurFillRimRadius, 1.4), "a sheet's blur grows inwards");
+        require(near(sheet.blurFillRadius, 8) && near(sheet.blurFillRimRadius, 1.4), "a sheet's blur grows inwards");
         require(near(sheet.blurFillRampDepth, 44) && pill.blurFillRampDepth <= 22, "at most to the middle of the glass");
-        require(near(resolve(GlassVariant::Regular, 160, style, 1.0).faceMaxLuminance, sheet.faceMaxLuminance), "no tint amount");
+        for (const double side : {24., 44., 84., 160., 700.}) {
+            const double bevel = std::min(side / 4, 20.) / 20;
+            const auto at = [&](double amount) { return resolve(GlassVariant::Regular, side, style, amount); };
+            const auto clear = at(0), middle = at(.5), tinted = at(1);
+            GlassEffect::setRegularMaterial(RegularGlassMaterial::Standard);
+            for (const double amount : {.5, .75, 1.}) {
+                const auto system = at(amount);
+                GlassEffect::setRegularMaterial(RegularGlassMaterial::Compositor);
+                const auto ours = at(amount);
+                GlassEffect::setRegularMaterial(RegularGlassMaterial::Standard);
+                require(near(ours.faceFillOpacity, system.faceFillOpacity) && near(ours.faceFillWhite, system.faceFillWhite) && near(ours.faceBlack, system.faceBlack) &&
+                            near(ours.faceMaxLuminance, system.faceMaxLuminance) && near(ours.blurFillRadius, system.blurFillRadius) && near(ours.blurRadius, system.blurRadius) &&
+                            near(ours.blurFillDarkenOpacity, system.blurFillDarkenOpacity) && near(ours.blurFillLightenOpacity, system.blurFillLightenOpacity) &&
+                            near(ours.blurFillNormalOpacity, system.blurFillNormalOpacity),
+                        "from the middle up the face and the blur are the system's");
+            }
+            GlassEffect::setRegularMaterial(RegularGlassMaterial::Compositor);
+            require(near(clear.blurFillRadius, 3.5) && near(clear.blurRadius, 2.8) && near(clear.blurFillRimRadius, bevel) && near(clear.blurFillNormalOpacity, .5), "clear: a gentle blur");
+            require(near(clear.faceFillOpacity, 0) && near(clear.faceBlack, .125) && near(clear.faceMaxLuminance, style == dark ? .72 : .94), "clear: an open face");
+            require(near(style == dark ? clear.blurFillDarkenOpacity : clear.blurFillLightenOpacity, style == dark ? .15 : .2), "clear: hardly evened out");
+            require(near(at(.25).blurFillRadius, 5.75) && near(at(.25).blurFillRimRadius, 1.2 * bevel), "in a straight line between");
+            for (const auto &glass : {clear, middle, tinted}) {
+                require(near(glass.blurFillRampDepth, middle.blurFillRampDepth) && glass.backdropScale == middle.backdropScale, "every pixel and no seam, at every amount");
+                require(glass.blurOpacity0 * glass.blurRadius >= glass.blurFillRimRadius - 1e-9, "both blurs meet at the rim");
+            }
+        }
     }
     const auto sheet = resolve(GlassVariant::Regular, 160, dark, {});
     require(near(sheet.innerRefractionHeight, before.innerRefractionHeight), "the lens is the system's");
-    require(near(sheet.faceMaxLuminance, 0.6) && sheet.faceFillOpacity == 0, "dark glass is clear");
-    require(near(resolve(GlassVariant::Regular, 160, light, {}).faceFillOpacity, 0.02), "and so is light glass");
+    const auto day = resolve(GlassVariant::Regular, 160, light, {});
+    require(near(sheet.faceMaxLuminance, before.faceMaxLuminance) && near(sheet.blurFillDarkenOpacity, before.blurFillDarkenOpacity), "and so is the face of dark glass");
+    require(near(day.faceBlack, 0.4) && near(day.faceFillOpacity, 0.2) && near(day.blurFillLightenOpacity, 0.9), "and of light glass");
     require(near(resolve(GlassVariant::Clear, 160, dark, {}).faceMaxLuminance, clearBefore.faceMaxLuminance), "Clear stays");
     GlassEffect::setRegularMaterial(RegularGlassMaterial::Standard);
     require(near(resolve(GlassVariant::Regular, 160, dark, {}).faceMaxLuminance, before.faceMaxLuminance), "and back");

@@ -15,7 +15,7 @@ namespace uiui {
 enum class GlassEffectStyle : int { Regular = 0, Clear = 1 };
 
 // What Regular glass is made of. Compositor is the glass that lumen-glass draws behind the panels of a desktop:
-// clearer, and crisp at the rim, from where the blur grows inwards without a seam.
+// the same, but crisp at the rim, from where the blur grows inwards without a seam.
 enum class RegularGlassMaterial : int { Standard = 0, Compositor = 1 };
 
 // Translucent glass material effect for VisualEffectView (and PageControl platters).

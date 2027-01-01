@@ -100,26 +100,30 @@ ResolvedGlass resolveRegular(ipr::Size size, bool dark, double tintAmount) {
     return result;
 }
 
-// The glass of the lumen-glass compositor plugin, number by number (resolveGlass() in its core.cpp): Regular's geometry,
-// light and shadow with a blur of its own and a clearer face. It has no tint amount.
-ResolvedGlass resolveCompositor(ipr::Size size, bool dark) {
+// The glass of the lumen-glass compositor plugin, number by number (resolveGlass() in its core.cpp): Regular, of every
+// pixel behind it and with a blur that begins at the rim and grows inwards. From the middle of the tint amount up it is
+// Regular in everything else, and below it clearer than that.
+ResolvedGlass resolveCompositor(ipr::Size size, bool dark, double tintAmount) {
     const double m = shorterSide(size);
     const double t = std::clamp((m - 64) / 96, 0.0, 1.0);
-    ResolvedGlass result = resolveRegular(size, dark, standardTintAmount);
-    result.backdropScale = {GlassBackdropScale::Kind::Fixed, 0.5};
+    ResolvedGlass result = resolveRegular(size, dark, tintAmount);
+    result.blurRadius = tinting(2.8, 5, 5, tintAmount);
+    result.blurFillRadius = tinting(3.5, 8, 8, tintAmount);
+    result.blurFillDarkenOpacity = dark ? tinting(0.15, 0.9, 0.9, tintAmount) : 0;
+    result.blurFillLightenOpacity = dark ? 0 : tinting(0.2, 0.9, 0.9, tintAmount);
+    result.blurFillNormalOpacity = tinting(0.5, 0.5, 1, tintAmount);
+    result.faceBlack = dark ? 0.125 : tinting(0.125, 0.4, 0.4, tintAmount);
+    if (dark) {
+        const double small = tinting(0.72, 0.6, 0.6, tintAmount), large = tinting(0.72, 0.35, 0.35, tintAmount);
+        result.faceMaxLuminance = lerp(small, large, std::clamp((m - 64) / 40, 0.0, 1.0));
+    }
+    result.backdropScale = {GlassBackdropScale::Kind::Fixed, 1};
     const double bevel = result.innerRefractionHeight / 20; // of a large sheet's
-    result.blurFillRadius = 5;
-    result.blurFillRimRadius = 1.4 * bevel;
+    result.blurFillRimRadius = tinting(1, 1.4, 1.4, tintAmount) * bevel;
     result.blurFillRampDepth = std::min(44 * bevel, m / 2);
-    result.blurRadius = 3.9;
     const auto atLeastRim = [&](double opacity) { return std::max(opacity, result.blurFillRimRadius / result.blurRadius); };
     result.blurOpacity0 = atLeastRim(0.8 * t);
     result.blurOpacity1 = result.blurOpacity2 = result.blurOpacity3 = atLeastRim(0.4 * t);
-    result.blurFillDarkenOpacity = dark ? 0.25 : 0;
-    result.blurFillLightenOpacity = dark ? 0 : 0.35;
-    result.faceBlack = dark ? 0.125 : 0.14;
-    result.faceFillOpacity = dark ? 0 : 0.02;
-    result.faceMaxLuminance = dark ? 0.6 : 0.94;
     return result;
 }
 
@@ -343,14 +347,18 @@ ResolvedGlass GlassMaterialProvider::resolve(const GlassConfiguration &configura
         case GlassVariant::Regular:
             return withPixelLengthLighting(
                 GlassEffect::regularMaterial() == RegularGlassMaterial::Compositor
-                    ? resolveCompositor(configuration.size, dark)
+                    ? resolveCompositor(configuration.size, dark, tintAmount)
                     : resolveRegular(configuration.size, dark, tintAmount),
                 configuration.displayScale
             );
-        case GlassVariant::Clear:
-            return withPixelLengthLighting(
-                resolveClear(configuration.size, tintAmount), configuration.displayScale
-            );
+        case GlassVariant::Clear: {
+            auto glass = resolveClear(configuration.size, tintAmount);
+            if (GlassEffect::regularMaterial() == RegularGlassMaterial::Compositor &&
+                tintAmount <= standardTintAmount) {
+                glass.backdropScale = {GlassBackdropScale::Kind::Fixed, 1};
+            }
+            return withPixelLengthLighting(glass, configuration.displayScale);
+        }
         case GlassVariant::Slider:
             return resolveLens(
                 configuration.size, false, dark, configuration.controlTint, configuration.displayScale
