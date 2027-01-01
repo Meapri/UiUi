@@ -35,19 +35,15 @@ ipr::Rect intersection(const ipr::Rect &a, const ipr::Rect &b) {
     return {left, top, std::max(right - left, 0.0), std::max(bottom - top, 0.0)};
 }
 
-// The card corner that looks like a UiUi corner of this radius. A continuous corner starts 1.528 radii from
-// the edge's end but passes as close to the corner as the circle does, which fixes the superellipse's power;
-// where the side is too short for that (a capsule), it approaches the circle.
+// Continuous corners use lumen-glass's exact IPR G2/G3 continuous corner (power = 0) so
+// both elongated capsules (e.g. the bottom bar) and large sheets transition smoothly from
+// straight edges without circular G1 kinks. Exact circles keep power = 2.
 void setCorner(wayland::GlassCard &card, double radius, ipr::CornerCurve curve) {
     const double longest = std::min(card.width, card.height) / 2;
     radius = std::min(radius, longest);
-    const double extent = curve == ipr::CornerCurve::Continuous ? std::min(radius * 1.528, longest) : radius;
-    card.cornerRadius = extent;
-    card.cornerPower = 2;
-    if (extent > radius) {
-        const double depth = (1 - std::sqrt(0.5)) * radius / extent;
-        card.cornerPower = std::clamp(-std::log(2) / std::log(1 - depth), 2.0, 8.0);
-    }
+    card.cornerRadius = radius;
+    const bool pureCircle = radius >= longest && std::abs(card.width - card.height) <= 0.5;
+    card.cornerPower = (curve == ipr::CornerCurve::Continuous && radius > 0 && !pureCircle) ? 0.0 : 2.0;
 }
 
 // Whether the layer itself may put pixels on the surface.

@@ -73,7 +73,7 @@ inline std::optional<Words> encode(const GlassCard &card) {
     }
     const int32_t radius = std::clamp(fixed(card.cornerRadius), 0, std::min(width, height) / 2);
     const double power = card.cornerPower.value_or(card.profile == GlassProfile::Clear ? 2 : 4);
-    if (!(power >= 2 && power <= 8)) {
+    if (!(power == 0 || (power >= 2 && power <= 8))) {
         return std::nullopt;
     }
     return Words{
