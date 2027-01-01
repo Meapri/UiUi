@@ -1369,14 +1369,27 @@ void View::visitTintColorChange(bool original) {
     }
 }
 
+void View::markAncestorsPendingAnimations() {
+    for (auto parent = superview(); parent; parent = parent->superview()) {
+        if (parent->subtreeHasPendingAnimations_) {
+            return;
+        }
+        parent->subtreeHasPendingAnimations_ = true;
+    }
+}
+
 void View::setNeedsAnimationUpdate() {
     animationPending_ = true;
+    markAncestorsPendingAnimations();
     layer_->setNeedsRedraw();
 }
 
 bool View::hasPendingAnimations() const {
     if (animationPending_ || !propertyAnimations_.empty()) {
         return true;
+    }
+    if (!subtreeHasPendingAnimations_) {
+        return false;
     }
     for (const auto &child : *orderedSubviewSnapshot()) {
         if (child->hasPendingAnimations()) {
@@ -1387,32 +1400,61 @@ bool View::hasPendingAnimations() const {
 }
 
 void View::updateAnimations(double timestamp) {
+    if (!animationPending_ && propertyAnimations_.empty() && !subtreeHasPendingAnimations_) {
+        return;
+    }
     const auto lifetime = shared_from_this();
 
-    const auto propertyAnimations = propertyAnimations_;
-    for (const auto &animation : propertyAnimations) {
-        animation->advance(timestamp);
+    if (!propertyAnimations_.empty()) {
+        const auto propertyAnimations = propertyAnimations_;
+        for (const auto &animation : propertyAnimations) {
+            animation->advance(timestamp);
+        }
     }
     if (animationPending_) {
         animationPending_ = false;
         animationPending_ = advanceAnimations(timestamp) || animationPending_;
     }
-    const auto interactions = interactions_;
-    for (const auto &interaction : interactions) {
-        if (interaction->view().get() == this && interaction->animationPending_) {
-            interaction->animationPending_ = false;
-            const bool pending = interaction->advanceAnimations(timestamp);
-            if (interaction->view().get() == this) {
-                interaction->animationPending_ |= pending;
-                animationPending_ |= interaction->animationPending_;
+    if (!interactions_.empty() &&
+        std::any_of(interactions_.begin(), interactions_.end(), [&](const auto &interaction) {
+            return interaction->view().get() == this && interaction->animationPending_;
+        })) {
+        const auto interactions = interactions_;
+        for (const auto &interaction : interactions) {
+            if (interaction->view().get() == this && interaction->animationPending_) {
+                interaction->animationPending_ = false;
+                const bool pending = interaction->advanceAnimations(timestamp);
+                if (interaction->view().get() == this) {
+                    interaction->animationPending_ |= pending;
+                    animationPending_ |= interaction->animationPending_;
+                }
             }
         }
     }
-    const auto children = orderedSubviewSnapshot();
-
-    for (const auto &child : *children) {
-        if (child->superview().get() == this) {
-            child->updateAnimations(timestamp);
+    if (subtreeHasPendingAnimations_) {
+        subtreeHasPendingAnimations_ = false;
+        bool childPending = false;
+        try {
+            const auto children = orderedSubviewSnapshot();
+            for (const auto &child : *children) {
+                if (child->superview().get() == this) {
+                    if (child->animationPending_ || !child->propertyAnimations_.empty() ||
+                        child->subtreeHasPendingAnimations_) {
+                        child->updateAnimations(timestamp);
+                    }
+                    if (child->superview().get() == this &&
+                        (child->animationPending_ || !child->propertyAnimations_.empty() ||
+                         child->subtreeHasPendingAnimations_)) {
+                        childPending = true;
+                    }
+                }
+            }
+        } catch (...) {
+            subtreeHasPendingAnimations_ = true;
+            throw;
+        }
+        if (childPending) {
+            subtreeHasPendingAnimations_ = true;
         }
     }
 }
@@ -1529,11 +1571,22 @@ convertPoint(const View &source, ipr::Point point, const std::shared_ptr<View> &
     if (!view || !std::isfinite(point.x) || !std::isfinite(point.y)) {
         return std::nullopt;
     }
+    if (&source == view.get()) {
+        return point;
+    }
+    if (view->superview().get() == &source) {
+        return mapPoint(*view, point, true, presented);
+    }
+    if (source.superview() == view) {
+        return mapPoint(source, point, false, presented);
+    }
     std::vector<std::shared_ptr<const View>> sources;
+    sources.reserve(8);
     for (auto current = source.shared_from_this(); current; current = current->superview()) {
         sources.push_back(current);
     }
     std::vector<std::shared_ptr<const View>> destination;
+    destination.reserve(8);
     for (std::shared_ptr<const View> current = view; current; current = current->superview()) {
         destination.push_back(current);
     }
@@ -1616,7 +1669,7 @@ std::shared_ptr<View> View::hitTest(ipr::Point point) {
         if ((*it)->superview() != lifetime || *it == retainedMaskView_) {
             continue;
         }
-        const auto local = convertPointToView(point, *it);
+        const auto local = (*it)->convertPointFromSuperview(point);
         if (local) {
             if (auto hit = (*it)->hitTest(*local)) {
                 return hit;

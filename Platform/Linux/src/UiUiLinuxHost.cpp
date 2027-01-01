@@ -1,6 +1,7 @@
 #include "UiUiLinux/UiUiLinuxHost.h"
 #include "Diagnostics/Diagnostics.h"
 #include "GlassCollector.h"
+#include "Vulkan/LayerRenderer.h"
 #include "UiUi/Application/Application.h"
 #include "UiUi/Configuration/BehaviorSettings/BehaviorSettings.h"
 #include "UiUi/Events/InputEvents.h"
@@ -17,6 +18,7 @@ constexpr const char *kLogCategory = "UiUiLinux";
 constexpr double kPointsPerWheelUnit = 3.5;
 // Only fingers say when they stop.
 constexpr auto kScrollPause = std::chrono::milliseconds(140);
+constexpr auto kIdleTrimDelay = std::chrono::milliseconds(150);
 constexpr int kMousePointer = -1;
 
 Key keyFor(uint32_t keysym) {
@@ -71,6 +73,7 @@ struct LinuxHost::State {
     std::shared_ptr<Window> window = std::make_shared<Window>();
     std::shared_ptr<ViewController> controller;
     ipr::LayerRenderer *renderer = nullptr;
+    ipr::vulkan::LayerRenderer *vulkanRenderer = nullptr;
     std::unique_ptr<wayland::LinuxSurface> surface;
 
     // The desktop's setting, and what the scene has.
@@ -100,6 +103,7 @@ struct LinuxHost::State {
     bool isHovering = false;
     std::optional<ScrollFrame> scroll;
     wayland::Timer scrollPause;
+    wayland::Timer idleTrim;
     // Keeps the view alive while the surface points at its TextInputClient.
     std::shared_ptr<Responder> textResponder;
     // The text responder while the surface has the keyboard.
@@ -115,7 +119,15 @@ struct LinuxHost::State {
     std::function<bool(const wayland::KeyInput &)> keyHandler;
 
     explicit State(wayland::EventLoop &eventLoop)
-        : scrollPause(eventLoop, [this] { endScroll(); }), loop(eventLoop) {}
+        : scrollPause(eventLoop, [this] { endScroll(); }),
+          idleTrim(eventLoop, [this] { trimIdleRenderer(); }),
+          loop(eventLoop) {}
+
+    void trimIdleRenderer() {
+        if (vulkanRenderer) {
+            vulkanRenderer->trimIdleResources();
+        }
+    }
 
     ~State() {
         if (scene && scene->layer()) {
@@ -402,6 +414,7 @@ LinuxHost::create(std::unique_ptr<wayland::LayerTreeOutput> &output, wayland::Wa
     host->state_ = std::make_unique<State>(app.loop());
     auto &state = *host->state_;
     state.renderer = &output->renderer();
+    state.vulkanRenderer = dynamic_cast<ipr::vulkan::LayerRenderer *>(state.renderer);
     state.scene->layer()->setBackgroundColor({0, 0, 0, opaque ? 1.0f : 0.0f});
     state.scene->setMediaTimeSource(&wayland::monotonicSeconds);
     // The compositor draws the cursor, which hovers all the same.
@@ -616,7 +629,15 @@ bool LinuxHost::surfaceUpdate(wayland::LinuxSurface &surface, const wayland::Fra
         state.glass.apply(client);
     });
     state.syncText();
-    return state.scene->hasPendingUpdates();
+    const bool pending = state.scene->hasPendingUpdates();
+    if (state.vulkanRenderer) {
+        if (pending) {
+            state.idleTrim.stop();
+        } else {
+            state.idleTrim.start(kIdleTrimDelay);
+        }
+    }
+    return pending;
 }
 
 void LinuxHost::surfaceDidResize(wayland::LinuxSurface &surface) {
@@ -644,6 +665,7 @@ void LinuxHost::surfaceBackdropToneDidChange(wayland::LinuxSurface &surface) {
 }
 
 void LinuxHost::surfaceDidHide(wayland::LinuxSurface &) {
+    state_->idleTrim.stop();
     state_->cancelInput();
     state_->endHover();
     state_->setHasKeyboard(false);
@@ -691,7 +713,9 @@ void LinuxHost::surfacePointer(wayland::LinuxSurface &, const wayland::PointerIn
                 state.updateCursor(event.location);
                 if (event.kind == Kind::Motion) {
                     state.syncText(false);
-                    state.wake();
+                    if (state.scene->hasPendingUpdates()) {
+                        state.wake();
+                    }
                     return;
                 }
             }

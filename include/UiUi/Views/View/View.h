@@ -705,7 +705,10 @@ class View : public Responder {
     std::weak_ptr<Window> notifiedWindow_;
     bool notifiedWindowAttached_ = false;
     bool animationPending_ = false;
+    bool subtreeHasPendingAnimations_ = false;
     std::vector<std::shared_ptr<GestureRecognizer>> gestures_;
+
+    void markAncestorsPendingAnimations();
 
     void removeAllGestureRecognizers();
     std::shared_ptr<ipr::Layer> layer_;

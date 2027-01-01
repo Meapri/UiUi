@@ -309,6 +309,11 @@ void View::attachSubview(std::shared_ptr<View> view, bool isPrivate, size_t inde
     }
     view->superview_ = lifetime;
     ++view->attachmentRevision_;
+    if (view->animationPending_ || !view->propertyAnimations_.empty() ||
+        view->subtreeHasPendingAnimations_) {
+        subtreeHasPendingAnimations_ = true;
+        markAncestorsPendingAnimations();
+    }
     if (isPrivate) {
         children.push_back(view);
     } else {
